@@ -100,12 +100,8 @@ PERL_LIBDIR_LIST=(
 SERVICE_RESTART_BLACKLIST=(
     "bastille"
     "dev_aws_disk"
-    "ec2_configinit"
     "ec2_ephemeral_swap"
-    "ec2_fetchkey"
     "ec2_loghostkey"
-    "firstboot_pkg_upgrade"
-    "firstboot_pkgs"
     "immortaldir"
     "iocage"
     "runsvdir"
@@ -3978,6 +3974,19 @@ purge-distdir() {
     fi
 }
 
+__is-firstboot-service() {
+    awk '
+        sub(/^#[[:space:]]*KEYWORD:/, "") {
+            for (i = 1; i <= NF; i++) {
+                if ($i == "firstboot") {
+                    found = 1
+                }
+            }
+        }
+        END { exit !found }
+    ' "/usr/local/etc/rc.d/${1}"
+}
+
 start-local() {
     local _service_list=("${(@f)$(service -e | grep "^/usr/local/etc/rc.d/" | sed -e "s@^/usr/local/etc/rc.d/@@g")}")
 
@@ -3988,6 +3997,16 @@ start-local() {
         if [ -e "/usr/local/etc/rc.d/${_blacklisted_service}" ]; then
             message "Skipping service: ${_blacklisted_service}"
             _service_list=(${_service_list[@]:#${_blacklisted_service}})
+        fi
+    done
+
+    # Skip services meant to run only during the first boot
+    local _firstboot_service
+
+    for _firstboot_service in "${_service_list[@]}"; do
+        if __is-firstboot-service "${_firstboot_service}"; then
+            message "Skipping firstboot service: ${_firstboot_service}"
+            _service_list=(${_service_list[@]:#${_firstboot_service}})
         fi
     done
 
@@ -4033,6 +4052,16 @@ stop-local() {
         if [ -e "/usr/local/etc/rc.d/${_blacklisted_service}" ]; then
             message "Skipping service: ${_blacklisted_service}"
             _service_list=(${_service_list[@]:#${_blacklisted_service}})
+        fi
+    done
+
+    # Skip services meant to run only during the first boot
+    local _firstboot_service
+
+    for _firstboot_service in "${_service_list[@]}"; do
+        if __is-firstboot-service "${_firstboot_service}"; then
+            message "Skipping firstboot service: ${_firstboot_service}"
+            _service_list=(${_service_list[@]:#${_firstboot_service}})
         fi
     done
 
@@ -4085,16 +4114,7 @@ restart-local() {
     local _firstboot_service
 
     for _firstboot_service in "${_service_list[@]}"; do
-        if awk '
-            sub(/^#[[:space:]]*KEYWORD:/, "") {
-                for (i = 1; i <= NF; i++) {
-                    if ($i == "firstboot") {
-                        found = 1
-                    }
-                }
-            }
-            END { exit !found }
-        ' "/usr/local/etc/rc.d/${_firstboot_service}"; then
+        if __is-firstboot-service "${_firstboot_service}"; then
             message "Skipping firstboot service: ${_firstboot_service}"
             _service_list=(${_service_list[@]:#${_firstboot_service}})
         fi
