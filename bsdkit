@@ -4081,6 +4081,25 @@ restart-local() {
         fi
     done
 
+    # Skip services meant to run only during the first boot
+    local _firstboot_service
+
+    for _firstboot_service in "${_service_list[@]}"; do
+        if awk '
+            sub(/^#[[:space:]]*KEYWORD:/, "") {
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "firstboot") {
+                        found = 1
+                    }
+                }
+            }
+            END { exit !found }
+        ' "/usr/local/etc/rc.d/${_firstboot_service}"; then
+            message "Skipping firstboot service: ${_firstboot_service}"
+            _service_list=(${_service_list[@]:#${_firstboot_service}})
+        fi
+    done
+
     # Remove monit from the service list to restart it last
     local _monit_service=""
 
