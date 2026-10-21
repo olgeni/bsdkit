@@ -113,14 +113,18 @@ SERVICE_RESTART_BLACKLIST=(
 # Dotfiles installed in a user home directory by install-dotfiles, from
 # ansible/dotfiles (or /usr/local/share/skel as a fallback). Keep in sync
 # with dotfile_list in playbook/roles/bsdkit_dotfiles/tasks/main.yml, which
-# installs the same files for root and ec2-user.
+# installs the same files in /usr/local/share/skel and for ec2-user, and
+# with the modes set there (see __dotfile-mode).
 USER_DOTFILE_LIST=(
+    "cshrc"
     "inputrc"
     "kermrc"
     "login"
     "login_conf"
     "mail_aliases"
     "mailrc"
+    "profile"
+    "shrc"
     "vimrc"
     "zshrc"
 )
@@ -3460,6 +3464,19 @@ configure-crontab-jail() {
     ansible-jail-playbook ${_jail_name} -t crontab
 }
 
+# Mode of an installed dotfile, as stat -f '%Lp' prints it. Keep in sync
+# with the modes in playbook/roles/bsdkit_dotfiles/tasks/main.yml.
+__dotfile-mode() {
+    case $1 in
+        mail_aliases)
+            echo 600
+            ;;
+        *)
+            echo 644
+            ;;
+    esac
+}
+
 install-dotfiles() {
     local _dry_run=false
 
@@ -3500,18 +3517,19 @@ install-dotfiles() {
         error "No dotfile directory found."
     fi
 
-    local _dotfile _source _target
+    local _dotfile _source _target _mode
 
     for _dotfile in ${USER_DOTFILE_LIST[@]}; do
         _source=${_source_directory}/dot.${_dotfile}
         _target=${_home}/.${_dotfile}
+        _mode=$(__dotfile-mode ${_dotfile})
 
         if [ ! -f ${_source} ]; then
             warning "Skipping missing dotfile: ${_source}"
             continue
         fi
 
-        if cmp -s ${_source} ${_target} && [ "$(stat -f '%Lp' ${_target})" = "644" ]; then
+        if cmp -s ${_source} ${_target} && [ "$(stat -f '%Lp' ${_target})" = "${_mode}" ]; then
             continue
         fi
 
@@ -3519,7 +3537,7 @@ install-dotfiles() {
             message "Would install: ${_target}"
         else
             message "Installing: ${_target}"
-            install -m 0644 ${_source} ${_target}
+            install -m ${_mode} ${_source} ${_target}
         fi
     done
 }

@@ -7,52 +7,46 @@
     group: wheel
     mode: "0755"
 
+# Every dotfile in ansible/dotfiles. Keep in sync with USER_DOTFILE_LIST
+# and __dotfile-mode in the bsdkit script: "bsdkit install-dotfiles" installs
+# the same files, with the same modes, in the home directory of a user
+# created before this role ran.
+- name: Set dotfile_list
+  set_fact:
+    dotfile_list:
+      - cshrc
+      - inputrc
+      - kermrc
+      - login
+      - login_conf
+      - mail_aliases
+      - mailrc
+      - profile
+      - shrc
+      - vimrc
+      - zshrc
+
 # "bsdkit install-dotfiles" reads this directory when the bsdkit source tree
-# is not available; see USER_DOTFILE_LIST in the bsdkit script.
+# is not available. mail_aliases is 0600, as in /usr/share/skel.
 - name: Install dotfiles in /usr/local/share/skel
   copy:
     src: ../ansible/dotfiles/dot.{{ item }}
     dest: /usr/local/share/skel/dot.{{ item }}
     owner: root
     group: wheel
-    mode: "0644"
-  with_items:
-    - cshrc
-    - inputrc
-    - kermrc
-    - login
-    - login_conf
-    - mail_aliases
-    - mailrc
-    - profile
-    - shrc
-    - vimrc
-    - zshrc
+    mode: "{{ '0600' if item == 'mail_aliases' else '0644' }}"
+  with_items: "{{ dotfile_list }}"
 
-# Keep in sync with USER_DOTFILE_LIST in the bsdkit script, used by the
-# "bsdkit install-dotfiles" command to install the same files in the home
-# directory of a user created before this role ran.
-- name: Set dotfile_list
-  set_fact:
-    dotfile_list: "{{ dotfile_list | default([]) + [item] }}"
-  with_items:
-    - inputrc
-    - kermrc
-    - login
-    - login_conf
-    - mail_aliases
-    - mailrc
-    - vimrc
-    - zshrc
-
+# Root keeps the cshrc, profile and shrc that FreeBSD installs for it, which
+# are not the user versions in the skeleton.
 - name: Install dotfiles for root
   copy:
     src: ../ansible/dotfiles/dot.{{ item }}
     dest: /root/.{{ item }}
     owner: root
     group: wheel
-    mode: "0644"
-  with_items: "{{ dotfile_list }}"
+    mode: "{{ '0600' if item == 'mail_aliases' else '0644' }}"
+  with_items: "{{ dotfile_list | difference(['cshrc', 'profile', 'shrc']) }}"
 
 - name: Check if freebsd user exists
   command: pw usershow freebsd
@@ -80,7 +74,7 @@
     dest: /home/ec2-user/.{{ item }}
     owner: ec2-user
     group: ec2-user
-    mode: "0644"
+    mode: "{{ '0600' if item == 'mail_aliases' else '0644' }}"
   with_items: "{{ dotfile_list }}"
   when: platform_is_aws and ec2_user_exists is defined and ec2_user_exists.rc == 0
 
