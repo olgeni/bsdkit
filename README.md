@@ -113,8 +113,10 @@ bsdkit monit-setup
 ```
 
 `monit.alert_not_on` lists the events left out of the mail, as in monit's
-`not on { ... }`; it defaults to `instance`, monit's own start, stop and
-reload. `monit.mailserver.username` and `password` add SMTP authentication, and
+`not on { ... }`, separated by commas: `config-set monit.alert_not_on
+"instance, action"`. It defaults to `instance, action`, monit's own start,
+stop and reload and the actions run by hand (`monit restart`, `monitor`,
+`unmonitor`). `monit.mailserver.username` and `password` add SMTP authentication, and
 `monit.mailserver.hostname` sets the name given in HELO/EHLO.
 
 The playbook is split into roles under `playbook/roles` (SSH, pkg, ZFS,
