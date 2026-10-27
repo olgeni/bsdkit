@@ -178,7 +178,8 @@
       pid_file: /var/run/openvpn.pid
       host_only: false
 
-    - service: php-fpm
+    # The rc script is php_fpm; the binary and its pidfile keep the hyphen.
+    - service: php_fpm
       process: php-fpm
       pid_file: /var/run/php-fpm.pid
       host_only: false
