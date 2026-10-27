@@ -61,11 +61,19 @@ monit:
   ssl:
     verify: enable
     selfsigned: allow
+  # Alerts are mailed to this address. Empty sends no mail at all.
+  alert: ""
+  # From address of the alerts; empty leaves monit's monit@<hostname>.
+  mail_from: ""
   mailserver:
     host: ""
     port: ""
     username: ""
     password: ""
+    # Implicit TLS, as on port 465.
+    ssl: false
+    # Name given in HELO/EHLO; empty uses the local host name.
+    hostname: ""
   eventqueue:
     basedir: /var/monit
     slots: 16

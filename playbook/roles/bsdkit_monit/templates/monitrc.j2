@@ -42,7 +42,20 @@ set mailserver {{ bsdkit.monit.mailserver.host }}
 {% if bsdkit.monit.mailserver.password != '' %}
     password {{ bsdkit.monit.mailserver.password }}
 {% endif %}
+{% if bsdkit.monit.mailserver.ssl %}
+    using ssl
+{% endif %}
+{% if bsdkit.monit.mailserver.hostname != '' %}
+    using hostname {{ bsdkit.monit.mailserver.hostname }}
+{% endif %}
 {% endif -%}
+
+{% if bsdkit.monit.alert != '' %}
+set alert {{ bsdkit.monit.alert }}
+{% if bsdkit.monit.mail_from != '' %}
+set mail-format { from: {{ bsdkit.monit.mail_from }} }
+{% endif %}
+{% endif %}
 
 set eventqueue
     # set the base directory where events will be stored
