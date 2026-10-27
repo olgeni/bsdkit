@@ -51,7 +51,8 @@ set mailserver {{ bsdkit.monit.mailserver.host }}
 {% endif -%}
 
 {% if bsdkit.monit.alert != '' %}
-set alert {{ bsdkit.monit.alert }}
+set alert {{ bsdkit.monit.alert }}{% if bsdkit.monit.alert_not_on != '' %} not on { {{ bsdkit.monit.alert_not_on }} }{% endif %}
+
 {% if bsdkit.monit.mail_from != '' %}
 set mail-format { from: {{ bsdkit.monit.mail_from }} }
 {% endif %}
