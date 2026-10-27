@@ -64,8 +64,9 @@ monit:
   # Alerts are mailed to this address. Empty sends no mail at all.
   alert: ""
   # Events not mailed, comma-separated (monit's "not on { ... }"). The
-  # default leaves out monit's own start, stop and reload. Empty mails all.
-  alert_not_on: instance
+  # default leaves out monit's own start, stop and reload, and actions run
+  # by hand (monit restart, monitor, unmonitor). Empty mails all.
+  alert_not_on: instance, action
   # From address of the alerts; empty leaves monit's monit@<hostname>.
   mail_from: ""
   mailserver:
