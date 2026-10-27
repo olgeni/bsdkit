@@ -99,6 +99,22 @@ controlled by `BSDKIT_*` environment variables, listed at the top of the
 Per-host settings live in `/usr/local/etc/bsdkit.yml` and are managed with
 `config-get`, `config-set`, `config-del`, `config-keys` and `config-list`.
 
+monit mails no alerts until `monit.alert` names a recipient. To send them
+through a relay that accepts the host by its IP, such as the Google
+Workspace SMTP relay:
+
+```sh
+bsdkit config-set monit.alert admin@example.com
+bsdkit config-set monit.mail_from monit@example.com
+bsdkit config-set monit.mailserver.host smtp-relay.gmail.com
+bsdkit config-set monit.mailserver.port 465
+bsdkit config-set monit.mailserver.ssl true
+bsdkit monit-setup
+```
+
+`monit.mailserver.username` and `password` add SMTP authentication, and
+`monit.mailserver.hostname` sets the name given in HELO/EHLO.
+
 The playbook is split into roles under `playbook/roles` (SSH, pkg, ZFS,
 PostgreSQL, MySQL, monit, runit services, Consul, Nomad, Vault, GitLab Runner
 and others).
