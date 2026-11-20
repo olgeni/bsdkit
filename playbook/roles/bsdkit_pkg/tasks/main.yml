@@ -26,18 +26,51 @@
     mode: "0644"
   register: freebsd_repo_conf
 
+# The repository is verified once bsdkit ships keys/pkg-repo.pub (see
+# BSDKIT_PKG_PUBKEY in the bsdkit script, which uses the same paths).
+- name: Check for the bsdkit repository public key
+  set_fact:
+    bsdkit_pkg_pubkey_src: "{{ playbook_dir }}/../keys/pkg-repo.pub"
+    bsdkit_pkg_pubkey: /usr/local/etc/pkg/keys/bsdkit.pub
+
+- name: Install the bsdkit repository public key
+  when: bsdkit_pkg_pubkey_src is file
+  block:
+    - name: Create /usr/local/etc/pkg/keys
+      file:
+        path: "{{ bsdkit_pkg_pubkey | dirname }}"
+        state: directory
+        owner: root
+        group: wheel
+        mode: "0755"
+
+    - name: Copy the bsdkit repository public key
+      copy:
+        src: "{{ bsdkit_pkg_pubkey_src }}"
+        dest: "{{ bsdkit_pkg_pubkey }}"
+        owner: root
+        group: wheel
+        mode: "0644"
+      register: bsdkit_pubkey
+
 - name: Enable bsdkit repository
   copy:
     content: |
       bsdkit: {
-          url: "{{ bsdkit_root_url }}/packages-${ABI}-{{ bsdkit_tree }}-{{ bsdkit_pkgset }}"
+          url: "{{ bsdkit_root_url }}/packages-${ABI}-{{ bsdkit_tree }}-{{ bsdkit_pkgset }}"{% if bsdkit_pkg_pubkey_src is file %},
+          signature_type: "pubkey",
+          pubkey: "{{ bsdkit_pkg_pubkey }}"{% endif %}
+
       }
     dest: /usr/local/etc/pkg/repos/bsdkit.conf
     mode: "0644"
   register: bsdkit_repo_conf
 
 - name: Refresh package catalogues after a repository change
-  when: freebsd_repo_conf is changed or bsdkit_repo_conf is changed
+  when: >-
+    freebsd_repo_conf is changed or
+    bsdkit_repo_conf is changed or
+    bsdkit_pubkey is changed
   command:
     cmd: pkg update -f
   changed_when: true

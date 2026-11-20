@@ -82,6 +82,13 @@ ZFS_COMPRESSION_ALGORITHM=zstd
 
 BSDKIT_CONFIG=/usr/local/etc/bsdkit.yml
 BSDKIT_SRCDIR=$(dirname "$(realpath "$0")")
+
+# Public half of the key that signs the bsdkit package repositories (see
+# pkgkit). While keys/pkg-repo.pub is absent the repository is used unsigned;
+# once it is committed, every bsdkit.conf written here requires a valid
+# signature. Keep the installed path in sync with the bsdkit_pkg role.
+BSDKIT_PKG_PUBKEY_SRC=${BSDKIT_SRCDIR}/keys/pkg-repo.pub
+BSDKIT_PKG_PUBKEY=/usr/local/etc/pkg/keys/bsdkit.pub
 BSDKIT_SCRIPT=$(realpath $0)
 ANSIBLE_PYTHON_MIN_VERSION=3.12
 ANSIBLE_PYTHON_INTERPRETER=/usr/local/bin/python${ANSIBLE_PYTHON_MIN_VERSION}
@@ -1538,6 +1545,34 @@ __install-ca-root-nss() {
     fi
 }
 
+# Write the bsdkit repository configuration in ${_destdir}, with signature
+# verification when bsdkit ships the repository public key.
+__install-bsdkit-repo-conf() {
+    local _destdir=$1
+    local _url=$2
+
+    mkdir -p ${_destdir}/usr/local/etc/pkg/repos
+
+    if [ -f ${BSDKIT_PKG_PUBKEY_SRC} ]; then
+        install -o root -g wheel -m 0755 -d ${_destdir}${BSDKIT_PKG_PUBKEY:h}
+        install -o root -g wheel -m 0644 ${BSDKIT_PKG_PUBKEY_SRC} ${_destdir}${BSDKIT_PKG_PUBKEY}
+
+        cat > ${_destdir}/usr/local/etc/pkg/repos/bsdkit.conf << EOF
+bsdkit: {
+    url: "${_url}",
+    signature_type: "pubkey",
+    pubkey: "${BSDKIT_PKG_PUBKEY}"
+}
+EOF
+    else
+        cat > ${_destdir}/usr/local/etc/pkg/repos/bsdkit.conf << EOF
+bsdkit: {
+    url: "${_url}"
+}
+EOF
+    fi
+}
+
 __customize-base() {
     local _destdir=$1
 
@@ -1586,11 +1621,7 @@ FreeBSD-base: {
 }
 EOF
 
-    cat > ${_destdir}/usr/local/etc/pkg/repos/bsdkit.conf << EOF
-bsdkit: {
-    url: "${FREEBSD_PKG_URL}"
-}
-EOF
+    __install-bsdkit-repo-conf ${_destdir} ${FREEBSD_PKG_URL}
 
     return 0
 }
@@ -1841,6 +1872,8 @@ FreeBSD-base: {
 }
 EOF
 
+        # A local package directory, read through nullfs: it is trusted as
+        # is, so no signature verification here.
         cat > ${_destdir}/usr/local/etc/pkg/repos/bsdkit.conf << EOF
 bsdkit: {
     url: "file://${_pkgdir}"
@@ -2325,6 +2358,16 @@ create-jail() {
 
         for _repo in /usr/local/etc/pkg/repos/*(N); do
             install -o root -g wheel -m 644 ${_repo} ${_destdir}/usr/local/etc/pkg/repos/
+        done
+    fi
+
+    # The repository configurations copied above may name a signing public
+    # key by absolute path (see __install-bsdkit-repo-conf).
+    if [ -d /usr/local/etc/pkg/keys ]; then
+        install -o root -g wheel -m 755 -d ${_destdir}/usr/local/etc/pkg/keys
+
+        for _key in /usr/local/etc/pkg/keys/*(N); do
+            install -o root -g wheel -m 644 ${_key} ${_destdir}/usr/local/etc/pkg/keys/
         done
     fi
 
