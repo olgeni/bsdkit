@@ -37,6 +37,14 @@ By default, releases and packages are fetched from a custom mirror
 (`https://hub.olgeni.com/FreeBSD`). Set `BSDKIT_ROOT_URL`, `BSDKIT_TREE` and
 `BSDKIT_PKGSET` to use a different source.
 
+When the checkout contains `keys/pkg-repo.pub`, the public key of the
+repository signing key (see pkgkit), bsdkit installs it as
+`/usr/local/etc/pkg/keys/bsdkit.pub` and configures the `bsdkit` repository
+with `signature_type: "pubkey"`, so `pkg` rejects a catalogue that is unsigned
+or signed with another key. A different `BSDKIT_ROOT_URL` must then serve
+repositories signed with the same key. Without the file the repository is used
+unsigned.
+
 ## Installation
 
 bsdkit runs from a git checkout:
