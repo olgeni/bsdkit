@@ -56,12 +56,16 @@ get-gateway-address() {
 is-mount-point() {
     local _directory="${1%/}"
 
-    mount -p | awk '{ print $2 }' | grep -q "^${_directory}\$"
+    # awk reads all of its input: an early exit (grep -q) would kill mount
+    # with SIGPIPE, which pipefail reports as "not mounted".
+    mount -p | awk -v d="${_directory:-/}" '$2 == d { found = 1 } END { exit !found }'
 }
 
 is-mounted() {
     # Return 0 if anything is mounted at the given path
-    mount | grep -q " on $1 "
+    local _directory="${1%/}"
+
+    mount -p | awk -v d="${_directory:-/}" '$2 == d { found = 1 } END { exit !found }'
 }
 
 nullfs-mount() {
