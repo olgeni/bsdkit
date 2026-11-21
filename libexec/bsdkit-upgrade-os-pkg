@@ -313,6 +313,10 @@ _repo_file=${DESTDIR}/usr/local/etc/pkg/repos/FreeBSD.conf
 
 _repo_url=$(get-pkgbase-repo-url ${BSDKIT_VERSION} ${DESTDIR})
 
+# pkgbase-N on 15 and later, the ports keys on 14.
+_fingerprints=$(get-pkgbase-fingerprints ${_target_major} ${DESTDIR}) \
+    || error "No package signing keys under ${DESTDIR}/usr/share/keys"
+
 message "Pointing FreeBSD-base at ${_repo_url}"
 
 local -a _pkg
@@ -337,11 +341,11 @@ if is-yes ${FETCH_ONLY}; then
         cp ${_repo_file} ${_fetch_repo_dir}/FreeBSD.conf
     fi
 
-    set-pkgbase-repo-url ${_fetch_repo_dir}/FreeBSD.conf ${_repo_url} ${_target_major}
+    set-pkgbase-repo-url ${_fetch_repo_dir}/FreeBSD.conf ${_repo_url} ${_target_major} ${_fingerprints}
 
     _pkg+=(-R ${_fetch_repo_dir#${DESTDIR}})
 else
-    set-pkgbase-repo-url ${_repo_file} ${_repo_url} ${_target_major}
+    set-pkgbase-repo-url ${_repo_file} ${_repo_url} ${_target_major} ${_fingerprints}
 fi
 
 # The repository URL changed, so the cached catalogue is stale. Without -f pkg
