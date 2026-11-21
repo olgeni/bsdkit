@@ -140,6 +140,7 @@ These wrap the helpers in `libexec/`:
 | ------------------------ | --------------------------------------------------- |
 | `upgrade-os`             | Upgrade the operating system                        |
 | `upgrade-os-pkg`         | Upgrade a pkgbase system in a new boot environment  |
+| `pkgbasify`              | Convert a tarball system to pkgbase                 |
 | `upgrade-etc`            | Merge configuration changes into `/etc`             |
 | `upgrade-loader`         | Update the boot loader                              |
 | `delete-old-files`       | Remove files left over by an upgrade                |
