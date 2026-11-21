@@ -37,13 +37,8 @@ By default, releases and packages are fetched from a custom mirror
 (`https://hub.olgeni.com/FreeBSD`). Set `BSDKIT_ROOT_URL`, `BSDKIT_TREE` and
 `BSDKIT_PKGSET` to use a different source.
 
-When the checkout contains `keys/pkg-repo.pub`, the public key of the
-repository signing key (see pkgkit), bsdkit installs it as
-`/usr/local/etc/pkg/keys/bsdkit.pub` and configures the `bsdkit` repository
-with `signature_type: "pubkey"`, so `pkg` rejects a catalogue that is unsigned
-or signed with another key. A different `BSDKIT_ROOT_URL` must then serve
-repositories signed with the same key. Without the file the repository is used
-unsigned.
+The package repositories on the mirror are signed (see pkgkit), and bsdkit
+hosts check the signature: see [Package repository signature](#package-repository-signature).
 
 ## Installation
 
@@ -163,6 +158,53 @@ These wrap the helpers in `libexec/`:
 There are also cleanup commands such as `purge-be`, `purge-ko`,
 `purge-local-libdirs` and `destroy-zfs-snapshots`. As their names suggest, they
 delete things.
+
+### Package repository signature
+
+The `bsdkit` package repository is signed with an RSA key held on the build
+host (see pkgkit's README). The public half is committed here as
+`keys/pkg-repo.pub`. bsdkit installs it on every host as
+`/usr/local/etc/pkg/keys/bsdkit.pub` and writes the repository configuration
+with signature checking turned on:
+
+```
+bsdkit: {
+    url: "https://hub.olgeni.com/FreeBSD/packages-${ABI}-default-nox11",
+    signature_type: "pubkey",
+    pubkey: "/usr/local/etc/pkg/keys/bsdkit.pub"
+}
+```
+
+`pkg` then rejects a catalogue that is unsigned or signed with another key,
+and `pkg bootstrap` checks `Latest/pkg.pkg.pubkeysig` the same way. Where this
+happens:
+
+- `bsdkit configure`: the `bsdkit_pkg` role installs the key, writes
+  `/usr/local/etc/pkg/repos/bsdkit.conf` and runs `pkg update -f` when either
+  changes.
+- The `install-*` commands: the key and configuration go into the new system.
+- Jails get the host's repository configurations together with the keys they
+  refer to.
+- `test/test-user-data.sh` runs before bsdkit is cloned, so it carries a copy of
+  the key inline. Keep it identical to `keys/pkg-repo.pub`.
+- Not checked: the temporary `file://` repository used to install bsdkit's
+  own runtime packages from a local package directory.
+
+Signature checking is on only while `keys/pkg-repo.pub` exists. Without the
+file the repository is configured unsigned, as before. A different
+`BSDKIT_ROOT_URL` must serve repositories signed with the same key.
+
+When the signature does not match, `pkg update` prints "Invalid signature,
+removing repository" and the bsdkit packages disappear from the catalogue, but
+**it still exits 0**, so a failed update can go unnoticed until an install
+cannot find its package. Usual causes:
+
+- the host has an old key after a key rotation: run `bsdkit update` and
+  `bsdkit configure`;
+- a set was published unsigned or signed with another key: fix it on the
+  build host;
+- the mirror still serves a cached catalogue (up to an hour after an upload):
+  run `pkg update -f` again later.
 
 ## Building cloud images
 
