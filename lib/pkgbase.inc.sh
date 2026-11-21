@@ -48,6 +48,24 @@ get-pkgbase-repo-url() {
     echo "${BSDKIT_PKGBASE_SITE}/${_abi}/base_release_${_minor}"
 }
 
+get-pkgbase-fingerprints() {
+    # Print the fingerprints directory that verifies base packages for a
+    # major version, as seen from inside destdir: pkgbase-N where the
+    # release ships one (15 and later), the ports keys otherwise (14).
+
+    local _major=$1
+    local _destdir=${2:-}
+    _destdir=${_destdir%/}
+
+    if [ -d "${_destdir}/usr/share/keys/pkgbase-${_major}" ]; then
+        echo "/usr/share/keys/pkgbase-${_major}"
+    elif [ -d "${_destdir}/usr/share/keys/pkg" ]; then
+        echo "/usr/share/keys/pkg"
+    else
+        return 1
+    fi
+}
+
 set-pkgbase-repo-url() {
     # Point the FreeBSD-base repository at a given URL, editing the existing
     # configuration file in place. Other repository blocks are preserved
@@ -58,7 +76,10 @@ set-pkgbase-repo-url() {
     local _url=$2
     local _major=$3
 
-    local _fingerprints="/usr/share/keys/pkgbase-${_major}"
+    # FreeBSD 15 and later sign the base repositories with their own
+    # per-major keys. 14.x has no such directory and signs base packages
+    # with the ports keys, so callers targeting 14 pass the path here.
+    local _fingerprints=${4:-/usr/share/keys/pkgbase-${_major}}
 
     if [ ! -f "${_file}" ]; then
         mkdir -p "${_file:h}"

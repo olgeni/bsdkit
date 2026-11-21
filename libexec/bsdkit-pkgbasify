@@ -1,0 +1,1919 @@
+#!/usr/bin/env zsh
+
+# Convert a base system installed from distribution sets (or by
+# installworld) to pkgbase: the files stay where they are, but from now on
+# they belong to FreeBSD-* packages and are upgraded with pkg.
+#
+# The approach is the one of the FreeBSD Foundation's pkgbasify.lua:
+# register the packages without touching any file, then force-install them,
+# so pkg merges each configuration file against an identical pristine copy
+# and leaves local changes alone. What this script adds:
+#
+# - the running system is converted in a new boot environment, which is
+#   only activated after the result has been verified; the current one is
+#   the rollback;
+# - a directory (a jail root, a mounted disk) is snapshotted first and
+#   rolled back automatically if the conversion fails;
+# - every check runs before anything is modified, and a dry run shows the
+#   complete plan;
+# - accounts, sshd_config and login.conf are checked after the conversion
+#   and restored if pkg changed them;
+# - nothing is interactive except one confirmation, which -y answers.
+
+setopt errreturn nounset pipefail
+
+SCRIPT_PATH="$(dirname $(realpath $0))"
+SCRIPT_NAME="$(basename $0)"
+
+source ${SCRIPT_PATH}/../lib/system.inc.sh
+source ${SCRIPT_PATH}/../lib/colors.inc.sh
+source ${SCRIPT_PATH}/../lib/is-yes.inc.sh
+source ${SCRIPT_PATH}/../lib/hr-to-bytes.inc.sh
+source ${SCRIPT_PATH}/../lib/pkgbase.inc.sh
+
+zmodload zsh/system
+
+# Output must never abort the run: once files are being replaced, a write
+# error on a terminal that went away (EIO after a dropped SSH session) is
+# not a reason to stop halfway.
+functions[_pkgbasify_message]=${functions[message]}
+functions[_pkgbasify_warning]=${functions[warning]}
+
+message() {
+    _pkgbasify_message "$@" || true
+}
+
+warning() {
+    _pkgbasify_warning "$@" || true
+}
+
+if [ "$(uname -s)" != "FreeBSD" ]; then
+    error "Must be executed on FreeBSD."
+fi
+
+BSDKIT_PATH="$(realpath ${SCRIPT_PATH}/../)"
+
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/bin:/usr/local/sbin
+
+# ===========================================================================
+
+: ${DESTDIR:=""}
+: ${BOOTENV_ENABLE:="default"}
+: ${BOOTENV_NAME:="pkgbase-$(date +%F.%H%M)"}
+: ${BOOTENV_TEMPORARY:="no"}
+: ${DRY_RUN:="no"}
+: ${FETCH_ONLY:="no"}
+: ${FORCE:="no"}
+: ${ASSUME_YES:="no"}
+: ${KEEP_FAILED:="no"}
+: ${VERBOSE:="no"}
+: ${COMPONENTS:=""}
+: ${EXCLUDE_COMPONENTS:=""}
+: ${REPO_URL:=""}
+: ${MIN_FREE_SPACE:="5G"}
+: ${FETCH_RETRIES:="3"}
+: ${REPORT_ROOT:="/var/db/bsdkit-pkgbasify"}
+
+# Files that must come out of the conversion with the content they went in
+# with. master.passwd and group may gain entries but not lose or change any.
+: ${PRESERVE_FILES:="etc/master.passwd etc/group etc/ssh/sshd_config etc/login.conf"}
+
+REPO_NAME="FreeBSD-base"
+
+ALL_COMPONENTS=(base base-dbg kernel kernel-dbg lib32 lib32-dbg tests src)
+
+# Symlinks that the base system itself installs under /etc.
+KNOWN_ETC_SYMLINKS=(
+    /etc/aliases
+    /etc/localtime
+    /etc/motd
+    /etc/os-release
+    /etc/rmt
+    /etc/termcap
+    /etc/unbound
+)
+
+# Directories that hold nothing but base system files, scanned for files
+# no package owns once the conversion is done.
+ORPHAN_DIRS=(
+    /bin
+    /boot/kernel
+    /lib
+    /libexec
+    /rescue
+    /sbin
+    /usr/bin
+    /usr/lib
+    /usr/lib32
+    /usr/libexec
+    /usr/sbin
+)
+
+_stamp="$(date +%Y%m%d-%H%M%S)"
+
+split-list() {
+    # "a, b,c" -> a b c
+    local _item
+
+    for _item in ${(s:,:)${1:-}}; do
+        _item=${_item// /}
+
+        if [ -n "${_item}" ]; then
+            echo ${_item}
+        fi
+    done
+}
+
+# ===========================================================================
+
+usage() {
+    cat >&2 << EOF
+usage: ${SCRIPT_NAME} [-eEfFhknty] [-b name] [-c components] [-d destdir]
+       [-r url] [-v] [-x components]
+
+Convert a base system installed from distribution sets to pkgbase.
+
+  -b name   Boot environment name (default: pkgbase-<date>)
+  -c list   Install exactly these components (comma separated)
+  -d dir    Convert the system under dir (a jail root, a mounted disk)
+  -e        Require a boot environment (the default for the running system)
+  -E        Convert the running system in place, without a boot environment
+  -f        Override the checks that can be overridden (see below)
+  -F        Only download the packages into the package cache
+  -h        Show this help
+  -k        Keep a failed boot environment, or skip the automatic rollback
+            of a directory, for inspection
+  -n        Dry run: run every check and show the plan, change nothing
+  -r url    Repository URL (default: derived from freebsd-version)
+  -t        Activate the boot environment for the next boot only
+  -v        Verbose: list the packages and the files reported
+  -x list   Leave out these components (comma separated)
+  -y        Do not ask for confirmation
+
+Components: ${ALL_COMPONENTS[*]}
+Detected from the files present when -c is not given; src is never
+installed unless asked for.
+
+-f overrides: a repository whose FreeBSD_version or patch level differs
+from the system's, a kernel that is not one of the packaged ones (it is
+replaced), packaged files under /etc that are symlinks, low disk space, a
+separate /root filesystem in place, src over a VCS checkout. It also
+resumes a conversion that stopped halfway.
+EOF
+    exit ${1:-64}
+}
+
+OPTIND=1
+while getopts "b:c:d:eEfFhknr:tvx:y" OPT; do
+    case ${OPT} in
+        b)
+            BOOTENV_NAME=${OPTARG}
+            ;;
+        c)
+            COMPONENTS=${OPTARG}
+            ;;
+        d)
+            DESTDIR=${OPTARG%/}
+            ;;
+        e)
+            BOOTENV_ENABLE="yes"
+            ;;
+        E)
+            BOOTENV_ENABLE="no"
+            ;;
+        f)
+            FORCE="yes"
+            ;;
+        F)
+            FETCH_ONLY="yes"
+            ;;
+        h)
+            usage 0
+            ;;
+        k)
+            KEEP_FAILED="yes"
+            ;;
+        n)
+            DRY_RUN="yes"
+            ;;
+        r)
+            REPO_URL=${OPTARG}
+            ;;
+        t)
+            BOOTENV_TEMPORARY="yes"
+            ;;
+        v)
+            VERBOSE="yes"
+            ;;
+        x)
+            EXCLUDE_COMPONENTS=${OPTARG}
+            ;;
+        y)
+            ASSUME_YES="yes"
+            ;;
+        *)
+            usage
+            ;;
+    esac
+done
+
+shift $((OPTIND - 1))
+
+if [ $# -ne 0 ]; then
+    usage
+fi
+
+for _component in $(split-list "${COMPONENTS}") $(split-list "${EXCLUDE_COMPONENTS}"); do
+    if (( ! ${ALL_COMPONENTS[(Ie)${_component}]} )); then
+        error "Unknown component '${_component}' (valid: ${ALL_COMPONENTS[*]})"
+    fi
+done
+
+if [ "$(id -u)" != "0" ]; then
+    error "Must be executed as root."
+fi
+
+# Two conversions of the same system at once would interleave their pkg
+# runs; serialise the whole script instead of guessing which steps clash.
+# The lock belongs to this process, so it lasts exactly as long as the run,
+# whatever signals are ignored on the way.
+_lock_file=/var/run/${SCRIPT_NAME}.lock
+
+# zsystem flock does not create the file.
+if [ ! -e ${_lock_file} ]; then
+    : > ${_lock_file}
+fi
+
+if ! zsystem flock -t 0 ${_lock_file} 2> /dev/null; then
+    error "Another ${SCRIPT_NAME} is running"
+fi
+
+# ===========================================================================
+# State shared with cleanup().
+
+_mode=""                 # be, destdir or live
+_target=""               # root being converted: "" for /, else a path
+_tmp_dir=""              # throwaway pkg database and repository directory
+_be_created="no"
+_be_mounted="no"
+_be_mount=""
+_mounts=()               # mount points we created, in mount order
+_snapshot=""             # recursive snapshot of the target, dataset@name
+_var_snapshots=()        # snapshots of the shared /var datasets
+_report_dir=""
+_repo_file=""
+_repo_backup=""          # copy of the repository file, or "absent"
+_pkgdb_dir=""
+_pkgdb_backup=""
+_ponr="no"               # the force install has started
+_converted="no"          # converted and verified: never discard from here
+_resume="no"             # finishing a conversion that stopped halfway
+_auto_rollback="no"
+_continue_on_error="no"
+_post_failed="no"
+_done="no"
+
+restore-before-ponr() {
+    # Undo the only two things changed before the force install: the
+    # repository configuration and the package database.
+    if [ -n "${_repo_backup}" ]; then
+        if [ "${_repo_backup}" = "absent" ]; then
+            rm -f ${_repo_file}
+        else
+            cp -p ${_repo_backup} ${_repo_file}
+        fi
+
+        message "Restored ${_repo_file#${_target}}"
+    fi
+
+    # The backup directory holds local.sqlite and its WAL files as they
+    # were, or nothing if there was no database: either way, put exactly
+    # that back.
+    if [ -n "${_pkgdb_backup}" ] && [ -d "${_pkgdb_backup}" ]; then
+        local -a _saved
+        _saved=( ${_pkgdb_backup}/local.sqlite*(N) )
+
+        rm -f ${_pkgdb_dir}/local.sqlite ${_pkgdb_dir}/local.sqlite-wal \
+            ${_pkgdb_dir}/local.sqlite-shm ${_pkgdb_dir}/local.sqlite-journal
+
+        if [ ${#_saved[@]} -gt 0 ]; then
+            cp -p ${_saved[@]} ${_pkgdb_dir}/
+        fi
+
+        message "Restored the package database"
+    fi
+}
+
+rollback-snapshot() {
+    local _dataset=${_snapshot%@*}
+    local _name=${_snapshot#*@}
+    local _child
+
+    local _failed="no"
+
+    zfs list -H -o name -r ${_dataset} | while read _child; do
+        if zfs list -H -o name ${_child}@${_name} > /dev/null 2>&1; then
+            # Without -r: a newer snapshot (a periodic one, taken during the
+            # run) makes this fail rather than being destroyed silently.
+            if ! zfs rollback ${_child}@${_name}; then
+                warning "ROLLBACK FAILED for ${_child}: roll it back to @${_name} by hand"
+                _failed="yes"
+            fi
+        fi
+    done
+
+    if is-yes ${_failed}; then
+        return 1
+    fi
+
+    message "Rolled back to ${_snapshot}"
+}
+
+cleanup() {
+    local _status=$?
+
+    # A second ^C must not stop a rollback or a destroy halfway.
+    trap '' HUP INT TERM
+
+    # Every step below must run even if an earlier one fails.
+    setopt localoptions noerrreturn
+
+    if [ -n "${_tmp_dir}" ] && [ -d "${_tmp_dir}" ]; then
+        rm -r -f ${_tmp_dir}
+    fi
+
+    # devfs and nullfs mounts go in every case, success included: a devfs
+    # left on a stopped jail's /dev has no ruleset.
+    for ((i=${#_mounts[@]}; i>=1; i--)); do
+        if is-mount-point ${_mounts[i]}; then
+            umount -f ${_mounts[i]}
+        fi
+    done
+
+    _mounts=()
+
+    if is-yes ${_done}; then
+        return ${_status}
+    fi
+
+    local _discard="no"
+
+    if is-yes ${_converted}; then
+        _discard="no"
+    elif is-yes ${_be_created} && ! is-yes ${KEEP_FAILED}; then
+        _discard="yes"
+    elif is-yes ${_ponr} && is-yes ${_auto_rollback}; then
+        _discard="yes"
+    fi
+
+    # The report lives inside what is about to be destroyed or rolled back.
+    if is-yes ${_discard} && [ -n "${_report_dir}" ] && [ -d "${_report_dir}" ]; then
+        mkdir -p ${REPORT_ROOT}
+        cp -R -p ${_report_dir} ${REPORT_ROOT}/${_stamp}.failed
+        warning "Report saved in ${REPORT_ROOT}/${_stamp}.failed"
+    fi
+
+    if is-yes ${_be_mounted}; then
+        bectl umount -f ${BOOTENV_NAME} > /dev/null 2>&1
+        _be_mounted="no"
+    fi
+
+    if [ -n "${_be_mount}" ] && [ -d "${_be_mount}" ]; then
+        rmdir ${_be_mount} 2> /dev/null
+    fi
+
+    if is-yes ${_converted}; then
+        # Verified, and something trivial failed afterwards: keep the work.
+        if is-yes ${_be_created}; then
+            warning "Boot environment ${BOOTENV_NAME} is converted and verified, but was not activated."
+            warning "Activate it with: bectl activate ${BOOTENV_NAME}"
+        else
+            warning "${_target:-/} is converted and verified, but the last steps failed; see the messages above."
+        fi
+    elif is-yes ${_be_created}; then
+        # A half-converted root that bectl will happily boot is worse than
+        # no boot environment at all.
+        if is-yes ${KEEP_FAILED}; then
+            warning "Keeping failed boot environment ${BOOTENV_NAME} (not activated)"
+            warning "Destroy it with: bectl destroy -o ${BOOTENV_NAME}"
+        else
+            warning "Destroying incomplete boot environment ${BOOTENV_NAME}"
+            bectl destroy -F -o ${BOOTENV_NAME} > /dev/null 2>&1
+        fi
+    elif [ "${_mode}" = "destdir" ] || [ "${_mode}" = "live" ]; then
+        if ! is-yes ${_ponr}; then
+            restore-before-ponr
+        elif is-yes ${_auto_rollback}; then
+            warning "Rolling back ${_target} to ${_snapshot}"
+            # The database and the repository file are inside the snapshot.
+            rollback-snapshot
+        else
+            warning "The conversion did not complete: ${_target:-/} is partially converted."
+            warning "Fix the cause and run ${SCRIPT_NAME} again with -f to finish it."
+
+            if [ -n "${_snapshot}" ]; then
+                warning "The state before the conversion is in ${_snapshot} (recursive)."
+            fi
+        fi
+    fi
+
+    if [ ${#_var_snapshots[@]} -gt 0 ]; then
+        message "Snapshots of the shared /var datasets: ${_var_snapshots[*]}"
+    fi
+
+    return ${_status}
+}
+
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ===========================================================================
+# Helpers.
+
+refusals=()
+
+refuse() {
+    # A check that -f may override.
+    if is-yes ${FORCE}; then
+        warning "Overridden by -f: $*"
+    else
+        refusals+=("$*")
+    fi
+}
+
+confirm() {
+    if is-yes ${ASSUME_YES}; then
+        return 0
+    fi
+
+    local _answer=""
+
+    if ! { print -n "$1 [y/N] " > /dev/tty } 2> /dev/null; then
+        error "No terminal to ask for confirmation on; pass -y."
+    fi
+
+    read -r _answer < /dev/tty || _answer=""
+
+    case ${_answer} in
+        [Yy]|[Yy][Ee][Ss])
+            return 0
+            ;;
+    esac
+
+    return 1
+}
+
+non-empty-dir() {
+    local -a _entries
+    _entries=( $1/*(DN[1]) )
+
+    [ ${#_entries[@]} -gt 0 ]
+}
+
+run-logged() {
+    if [ -z "${_report_dir}" ]; then
+        "$@"
+        return
+    fi
+
+    # The status is the command's: tee failing to write to a terminal that
+    # went away (it keeps writing the log) does not make pkg fail.
+    local -a _status
+    _status=(0)
+
+    "$@" 2>&1 | tee -a ${_report_dir}/pkg.log || _status=(${pipestatus[@]})
+
+    return ${_status[1]}
+}
+
+post-step() {
+    # In BE mode and for a directory that can be rolled back, any failure
+    # aborts the run and cleanup() discards the work. In place, with no way
+    # back, keep going so the system ends up as complete as possible.
+    local _description=$1
+    shift
+
+    if is-yes ${_continue_on_error}; then
+        if ! "$@"; then
+            warning "Failed: ${_description}"
+            _post_failed="yes"
+        fi
+    else
+        "$@" || error "Failed: ${_description}"
+    fi
+}
+
+mounted-dataset() {
+    # Print the ZFS dataset mounted at a path, if any.
+    zfs list -H -o mounted,mountpoint,name 2> /dev/null \
+        | awk -v m="$1" '$1 == "yes" && $2 == m && !n++ { print $3 }' || true
+}
+
+kernel-ident() {
+    # The ident of the kernel on disk, which is the one being replaced.
+    # GENERIC embeds its configuration; for a kernel that does not, fall
+    # back to the running kernel when it is the same file.
+    local _root=$1
+    local _ident=""
+
+    if whence -p config > /dev/null 2>&1; then
+        _ident=$(config -x ${_root}/boot/kernel/kernel 2> /dev/null \
+            | awk '$1 == "ident" && !n++ { print $2 }') || _ident=""
+    fi
+
+    if [ -z "${_ident}" ] && [ -z "${_root}" ] && [ "$(sysctl -n kern.bootfile)" = "/boot/kernel/kernel" ]; then
+        _ident=$(sysctl -n kern.ident)
+    fi
+
+    echo ${_ident}
+}
+
+# ===========================================================================
+# Mode.
+
+if [ -n "${DESTDIR}" ]; then
+    [ -d "${DESTDIR}" ] || error "No such directory: ${DESTDIR}"
+
+    DESTDIR=$(realpath ${DESTDIR})
+
+    if [ "${DESTDIR}" = "/" ]; then
+        DESTDIR=""
+    fi
+fi
+
+# Thin jails (bsdkit's .base, bastille's .bastille) share their base system
+# with others through symlinks; that shared copy is what would need
+# converting, not the jail.
+if [ -n "${DESTDIR}" ]; then
+    if [ -d ${DESTDIR}/.base ] || [ -d ${DESTDIR}/.bastille ] || [ -L ${DESTDIR}/bin ] || [ -L ${DESTDIR}/lib ]; then
+        error "Destination directory is a thin jail"
+    fi
+fi
+
+# The host writes to these paths directly (backups, restores, pwd_mkdb), so
+# a symlink planted in a jail's root must not lead it outside.
+if [ -n "${DESTDIR}" ]; then
+    for _path in etc etc/ssh tmp var var/db var/db/pkg usr usr/local usr/local/etc \
+        usr/local/etc/pkg usr/local/etc/pkg/repos ${(z)PRESERVE_FILES}; do
+        if [ -L ${DESTDIR}/${_path} ]; then
+            error "${DESTDIR}/${_path} is a symlink, refusing to write through it"
+        fi
+    done
+fi
+
+if [ -n "${DESTDIR}" ] && [ ! -x ${DESTDIR}/bin/freebsd-version ]; then
+    error "No FreeBSD base system under ${DESTDIR}"
+fi
+
+# A basejail (iocage) mounts a shared release over the base directories;
+# writing there would convert every jail sharing it, half-way.
+if [ -n "${DESTDIR}" ]; then
+    mount -p | while read _dev _mountpoint _fstype _rest; do
+        if [ "${_fstype}" != "nullfs" ] || [[ ${_mountpoint} != ${DESTDIR}/* ]]; then
+            continue
+        fi
+
+        case ${_mountpoint#${DESTDIR}} in
+            /bin|/boot|/lib|/libexec|/rescue|/sbin|/usr/bin|/usr/include|/usr/lib|/usr/lib32|/usr/libdata|/usr/libexec|/usr/sbin|/usr/share)
+                error "${_mountpoint} is a nullfs mount of ${_dev}: a basejail, convert the release it shares instead"
+                ;;
+        esac
+    done
+fi
+
+# Files with the schg flag cannot be replaced above securelevel 0, and pkg
+# would find that out halfway through.
+if [ "$(sysctl -n kern.securelevel)" -gt 0 ]; then
+    error "kern.securelevel is $(sysctl -n kern.securelevel): system immutable files cannot be replaced"
+fi
+
+_bootenv_reason=""
+
+if is-jailed; then
+    _bootenv_reason="running in a jail"
+elif ! kenv -q zfs_be_root > /dev/null 2>&1; then
+    _bootenv_reason="root filesystem is not a ZFS boot environment"
+fi
+
+_analysis_only="no"
+
+if is-yes ${DRY_RUN} || is-yes ${FETCH_ONLY}; then
+    _analysis_only="yes"
+fi
+
+if [ -n "${DESTDIR}" ]; then
+    if [ "${BOOTENV_ENABLE}" = "yes" ]; then
+        error "-e and -d are incompatible"
+    fi
+
+    BOOTENV_ENABLE="no"
+fi
+
+case ${BOOTENV_ENABLE} in
+    default)
+        if [ -n "${DESTDIR}" ]; then
+            BOOTENV_ENABLE="no"
+        elif [ -z "${_bootenv_reason}" ]; then
+            BOOTENV_ENABLE="yes"
+        elif is-yes ${_analysis_only}; then
+            BOOTENV_ENABLE="no"
+        else
+            # Unlike upgrade-os-pkg, never fall back to an in-place
+            # conversion of the running system by default: there is no way
+            # back from it.
+            error "Cannot use a boot environment (${_bootenv_reason}); pass -E to convert the running system in place"
+        fi
+        ;;
+    yes)
+        if [ -n "${_bootenv_reason}" ]; then
+            error "Cannot use a boot environment: ${_bootenv_reason}"
+        fi
+        ;;
+esac
+
+if is-yes ${BOOTENV_ENABLE}; then
+    _mode="be"
+    whence -p bectl > /dev/null 2>&1 || error "missing requirement: bectl"
+elif [ -n "${DESTDIR}" ]; then
+    _mode="destdir"
+else
+    _mode="live"
+fi
+
+if is-yes ${BOOTENV_TEMPORARY} && [ "${_mode}" != "be" ]; then
+    error "-t needs a boot environment"
+fi
+
+# A jail running on the directory: its services keep running from the files
+# being replaced, and a rollback would pull them from under it.
+_jail_jid=""
+
+if [ -n "${DESTDIR}" ]; then
+    _jail_jid=$(jls jid path 2> /dev/null | awk -v p="${DESTDIR}" '$2 == p && !n++ { print $1 }') || _jail_jid=""
+fi
+
+# The analysis runs against the system as it is now; in BE mode the boot
+# environment is a clone of it.
+_src=${DESTDIR}
+
+# ===========================================================================
+# What is installed.
+
+# Nothing under -d is executed on the host: a jail's root controls those
+# binaries, and running them here as root would be a way out of the jail.
+# The versions are read as data instead.
+_osrelease=$(sed -n -e 's/^USERLAND_VERSION="\(.*\)"$/\1/p' ${_src}/bin/freebsd-version)   # 14.3-RELEASE-p4
+_version=${_osrelease%%-*}                 # 14.3
+_branch=${${_osrelease#*-}%%-*}            # RELEASE
+_major=${_version%%.*}
+_minor=${_version#*.}
+
+if [[ ${_major} != <-> ]] || [[ ${_minor} != <-> ]]; then
+    error "Cannot parse the base system version '${_osrelease}'"
+fi
+
+if [ ${_major} -lt 14 ]; then
+    error "FreeBSD ${_osrelease} is not supported (14.0 or later is required)"
+fi
+
+_kernel_release=""
+
+if [ -e ${_src}/boot/kernel/kernel ]; then
+    _kernel_release=$(what -qs ${_src}/boot/kernel/kernel 2> /dev/null \
+        | awk '$1 == "FreeBSD" && !n++ { print $2 }') || _kernel_release=""
+fi
+
+_local_osversion=$(awk '/^#define[ \t]+__FreeBSD_version/ { print $3; exit }' ${_src}/usr/include/sys/param.h 2> /dev/null) || _local_osversion=""
+
+if [[ ${_local_osversion} != <-> ]]; then
+    error "Cannot read __FreeBSD_version from ${_src}/usr/include/sys/param.h"
+fi
+
+_install_type=$(get-install-type ${_src})
+
+case ${_install_type} in
+    tarball)
+        ;;
+    pkgbase|mixed)
+        # Registration comes before the files are written, so a conversion
+        # that stopped halfway also looks like pkgbase here. Its report
+        # directory has "started" but not "completed".
+        _incomplete=()
+
+        for _marker in ${_src}${REPORT_ROOT}/*/started(N); do
+            if [ ! -e ${_marker:h}/completed ]; then
+                _incomplete+=(${_marker:h})
+            fi
+        done
+
+        if is-yes ${FORCE}; then
+            warning "Resuming the conversion of ${_src:-/}: every registered FreeBSD-* package is installed again"
+            _resume="yes"
+        elif [ ${#_incomplete[@]} -gt 0 ]; then
+            error "A conversion of ${_src:-/} did not complete (${_incomplete[-1]#${_src}}); run again with -f to finish it"
+        elif [ "${_install_type}" = "mixed" ]; then
+            error "${_src:-/} is partially converted (some base files are owned by packages, others are not); -f finishes the conversion"
+        else
+            message "${_src:-/} is already managed by pkgbase, nothing to do."
+            exit 0
+        fi
+        ;;
+    *)
+        error "Base system under ${_src:-/} is '${_install_type}', refusing to convert"
+        ;;
+esac
+
+# ---------------------------------------------------------------------------
+# pkg. In every mode the host's binary does the work (pkg -c only changes
+# the root it works on), so that is the one whose version matters. 2.7 is
+# the first release that keeps configuration files intact across this
+# conversion.
+
+if [ ! -x /usr/local/sbin/pkg ]; then
+    error "pkg is not installed; run 'pkg bootstrap' first"
+fi
+
+_pkg_version=$(pkg -v)
+
+if [ "$(pkg version -t ${_pkg_version} 2.7)" = "<" ]; then
+    error "pkg ${_pkg_version} is too old: 2.7 or later is required ('pkg upgrade pkg')"
+fi
+
+if [ -n "${DESTDIR}" ] && [ ! -x ${DESTDIR}/usr/local/sbin/pkg ]; then
+    warning "pkg is not installed under ${DESTDIR}: it will need it to manage the base packages"
+fi
+
+# ---------------------------------------------------------------------------
+# Repository.
+
+_fingerprints=$(get-pkgbase-fingerprints ${_major} ${_src}) \
+    || error "No package signing keys under ${_src}/usr/share/keys"
+
+if [ -z "${REPO_URL}" ]; then
+    _abi=$(get-pkgbase-abi ${_version} ${_src})
+
+    case ${_branch} in
+        RELEASE|BETA*|RC*)
+            REPO_URL="${BSDKIT_PKGBASE_SITE}/${_abi}/base_release_${_minor}"
+            ;;
+        STABLE|PRERELEASE|CURRENT|ALPHA*)
+            REPO_URL="${BSDKIT_PKGBASE_SITE}/${_abi}/base_latest"
+            ;;
+        *)
+            error "No pkgbase repository for branch ${_branch}; pass one with -r"
+            ;;
+    esac
+fi
+
+# ===========================================================================
+# Throwaway pkg state for the analysis: a private database holding only the
+# FreeBSD-base catalogue, and a repository directory with nothing else in
+# it. Nothing of the system's own configuration is read or written.
+
+# pkg -c needs a populated /dev in the root it works on.
+if [ -n "${_src}" ] && ! is-mounted ${_src}/dev; then
+    mount -t devfs devfs ${_src}/dev
+    _mounts+=(${_src}/dev)
+fi
+
+_tmp_dir=$(mktemp -d ${_src}/tmp/${SCRIPT_NAME}.XXXXXX)
+_tmp_inner=${_tmp_dir#${_src}}
+
+set-pkgbase-repo-url ${_tmp_dir}/repos/${REPO_NAME}.conf ${REPO_URL} ${_major} ${_fingerprints}
+
+_apkg=(pkg)
+
+if [ -n "${_src}" ]; then
+    _apkg=(pkg -c ${_src})
+fi
+
+_apkg+=(-o PKG_DBDIR=${_tmp_inner}/db -o IGNORE_OSVERSION=yes -R ${_tmp_inner}/repos)
+
+message "Fetching the ${REPO_NAME} catalogue from ${REPO_URL}"
+
+${_apkg[@]} update -f -q -r ${REPO_NAME} || error "Cannot fetch the catalogue from ${REPO_URL}"
+
+_remote_packages=( ${(f)"$(${_apkg[@]} rquery -U -r ${REPO_NAME} '%n')"} )
+
+if [ ${#_remote_packages[@]} -eq 0 ]; then
+    error "The repository at ${REPO_URL} is empty"
+fi
+
+_remote_version=$(${_apkg[@]} rquery -U -r ${REPO_NAME} '%v' FreeBSD-runtime 2> /dev/null) || _remote_version=""
+
+if [ -z "${_remote_version}" ]; then
+    error "The repository at ${REPO_URL} has no FreeBSD-runtime package"
+fi
+
+_remote_osversion=$(${_apkg[@]} rquery -U -r ${REPO_NAME} '%At=%Av' FreeBSD-runtime \
+    | awk -F= '$1 == "FreeBSD_version" && !n++ { print $2 }') || _remote_osversion=""
+
+# ---------------------------------------------------------------------------
+# Version check. The packages replace every base file, so a mismatch is an
+# upgrade or a downgrade of the whole system in disguise.
+
+_ignore_osversion="no"
+
+if [[ ${_remote_osversion} != <-> ]]; then
+    refuse "FreeBSD-runtime carries no FreeBSD_version annotation, so the versions cannot be compared"
+    _ignore_osversion="yes"
+elif [ $((_remote_osversion / 100000)) -ne $((_local_osversion / 100000)) ]; then
+    error "Repository is for another major version (${_remote_osversion} vs ${_local_osversion})"
+elif [ ${_remote_osversion} -lt ${_local_osversion} ]; then
+    refuse "Repository packages are older than the system (FreeBSD_version ${_remote_osversion} vs ${_local_osversion}): the conversion would downgrade it"
+    _ignore_osversion="yes"
+elif [ ${_remote_osversion} -gt ${_local_osversion} ]; then
+    refuse "Repository packages are newer than the system (FreeBSD_version ${_remote_osversion} vs ${_local_osversion}): update the system first, or -f to upgrade it during the conversion"
+    _ignore_osversion="yes"
+fi
+
+# FreeBSD_version stays the same across patch levels: compare those too,
+# so a repository behind the system does not quietly downgrade it.
+_local_pkgversion=${_version}
+
+if [[ ${_osrelease} == *-p<-> ]]; then
+    _local_pkgversion="${_version}p${_osrelease##*-p}"
+fi
+
+_patch_note=""
+
+case $(pkg version -t ${_remote_version} ${_local_pkgversion}) in
+    "<")
+        refuse "Repository packages (${_remote_version}) are older than the system (${_local_pkgversion}): the conversion would downgrade it"
+        ;;
+    ">")
+        _patch_note="the conversion updates the system from ${_local_pkgversion} to ${_remote_version}"
+        ;;
+esac
+
+# ===========================================================================
+# Components.
+
+typeset -A _reason
+typeset -U _selected
+_selected=()
+
+_has_kernel="no"
+
+if [ -e ${_src}/boot/kernel/kernel ] && ! { [ -z "${_src}" ] && is-jailed }; then
+    _has_kernel="yes"
+fi
+
+if [ -n "${COMPONENTS}" ]; then
+    _selected=( $(split-list "${COMPONENTS}") )
+
+    for _component in ${_selected[@]}; do
+        _reason[${_component}]="requested with -c"
+    done
+else
+    _selected=(base)
+    _reason[base]="always"
+
+    if is-yes ${_has_kernel}; then
+        _selected+=(kernel)
+        _reason[kernel]="/boot/kernel/kernel exists"
+
+        if non-empty-dir ${_src}/usr/lib/debug/boot/kernel; then
+            _selected+=(kernel-dbg)
+            _reason[kernel-dbg]="/usr/lib/debug/boot/kernel is not empty"
+        fi
+    fi
+
+    if [ -e ${_src}/usr/lib/debug/lib/libc.so.7.debug ]; then
+        _selected+=(base-dbg)
+        _reason[base-dbg]="/usr/lib/debug/lib/libc.so.7.debug exists"
+    fi
+
+    # Not just a non-empty /usr/lib32: base.txz ships empty subdirectories.
+    if [ -e ${_src}/usr/lib32/libc.so.7 ]; then
+        _selected+=(lib32)
+        _reason[lib32]="/usr/lib32/libc.so.7 exists"
+    fi
+
+    if [ -e ${_src}/usr/lib/debug/usr/lib32/libc.so.7.debug ]; then
+        _selected+=(lib32-dbg)
+        _reason[lib32-dbg]="/usr/lib/debug/usr/lib32/libc.so.7.debug exists"
+    fi
+
+    if non-empty-dir ${_src}/usr/tests; then
+        _selected+=(tests)
+        _reason[tests]="/usr/tests is not empty"
+    fi
+fi
+
+for _component in $(split-list "${EXCLUDE_COMPONENTS}"); do
+    _selected=( ${_selected:#${_component}} )
+done
+
+if (( ! ${_selected[(Ie)base]} )); then
+    error "The base component cannot be left out"
+fi
+
+if (( ${_selected[(Ie)src]} )); then
+    if [ -e ${_src}/usr/src/.git ] || [ -e ${_src}/usr/src/.svn ]; then
+        refuse "/usr/src is a VCS checkout, and the src component would overwrite it"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Kernel. Pick the package that matches the kernel on disk, so a MINIMAL
+# kernel stays MINIMAL where one is packaged; a custom kernel (bsdkit builds
+# one) has no package, and installing GENERIC over it is a decision the user
+# has to make.
+
+_kernel_package=""
+
+if (( ${_selected[(Ie)kernel]} || ${_selected[(Ie)kernel-dbg]} )); then
+    _ident=$(kernel-ident "${_src}")
+
+    if [ -n "${_ident}" ] && (( ${_remote_packages[(Ie)FreeBSD-kernel-${(L)_ident}]} )); then
+        _kernel_package="FreeBSD-kernel-${(L)_ident}"
+    else
+        for _candidate in FreeBSD-kernel-generic FreeBSD-kernel-generic64 FreeBSD-kernel-generic64le; do
+            if (( ${_remote_packages[(Ie)${_candidate}]} )); then
+                _kernel_package=${_candidate}
+                break
+            fi
+        done
+
+        [ -n "${_kernel_package}" ] || error "The repository has no generic kernel package"
+
+        refuse "The kernel on disk (${_ident:-unknown ident}) has no package; ${_kernel_package} would replace it (or leave it alone with -x kernel,kernel-dbg)"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Packages. From 15 on the base system is grouped in sets; 14 has only the
+# individual packages, sorted here by name the way the sets would.
+
+_packages=()
+_missing_components=()
+
+component-packages() {
+    local _component=$1
+    local _package
+
+    case ${_component} in
+        kernel)
+            echo ${_kernel_package}
+            return
+            ;;
+        kernel-dbg)
+            if (( ${_remote_packages[(Ie)${_kernel_package}-dbg]} )); then
+                echo ${_kernel_package}-dbg
+            fi
+            return
+            ;;
+    esac
+
+    if (( ${_remote_packages[(Ie)FreeBSD-set-base]} )); then
+        if (( ${_remote_packages[(Ie)FreeBSD-set-${_component}]} )); then
+            echo FreeBSD-set-${_component}
+        fi
+        return
+    fi
+
+    for _package in ${_remote_packages[@]}; do
+        case ${_package} in
+            FreeBSD-src|FreeBSD-src-*)
+                [ "${_component}" = "src" ] && echo ${_package}
+                ;;
+            FreeBSD-tests|FreeBSD-tests-*)
+                [ "${_component}" = "tests" ] && echo ${_package}
+                ;;
+            FreeBSD-kernel-man)
+                [ "${_component}" = "base" ] && echo ${_package}
+                ;;
+            FreeBSD-kernel-*)
+                # Kernels are chosen above.
+                ;;
+            *-dbg-lib32)
+                [ "${_component}" = "lib32-dbg" ] && echo ${_package}
+                ;;
+            *-lib32)
+                [ "${_component}" = "lib32" ] && echo ${_package}
+                ;;
+            *-dbg)
+                [ "${_component}" = "base-dbg" ] && echo ${_package}
+                ;;
+            *)
+                [ "${_component}" = "base" ] && echo ${_package}
+                ;;
+        esac
+    done
+
+    return 0
+}
+
+for _component in ${_selected[@]}; do
+    _component_packages=( $(component-packages ${_component}) )
+
+    if [ ${#_component_packages[@]} -eq 0 ]; then
+        if [ "${_reason[${_component}]:-}" = "requested with -c" ] || [ "${_component}" = "base" ]; then
+            error "The repository has no packages for the ${_component} component"
+        fi
+
+        _missing_components+=(${_component})
+        continue
+    fi
+
+    _packages+=(${_component_packages[@]})
+done
+
+for _component in ${_missing_components[@]}; do
+    warning "The repository has no packages for the ${_component} component, skipping it"
+    _selected=( ${_selected:#${_component}} )
+done
+
+# ===========================================================================
+# Checks that need no package files.
+
+# Space: the packages are downloaded, then every base file is rewritten next
+# to itself before the old copy goes, and pkg does not handle running out
+# of space gracefully halfway through.
+_avail_kb=$(df -k ${_src:-/} | awk 'NR == 2 { print $4 }')
+_min_free=$(hr-to-bytes ${MIN_FREE_SPACE})
+
+if [ $((_avail_kb * 1024)) -lt ${_min_free} ]; then
+    refuse "Only $((_avail_kb / 1024)) MiB available on ${_src:-/}, ${MIN_FREE_SPACE} recommended (MIN_FREE_SPACE)"
+fi
+
+# Read-only filesystems pkg would write through, such as a /var/empty
+# dataset with readonly=on: pkg fails setting its time halfway through.
+# Collected here as paths inside the target, and checked against the
+# packaged paths once they are known; the plan mentions the likely ones.
+_readonly=()
+
+mount -p | while read _dev _mountpoint _fstype _options _rest; do
+    case ${_fstype} in
+        zfs|ufs|nullfs|tmpfs)
+            ;;
+        *)
+            continue
+            ;;
+    esac
+
+    case ",${_options}," in
+        *,ro,*)
+            ;;
+        *)
+            continue
+            ;;
+    esac
+
+    if [ "${_mode}" = "be" ]; then
+        # Only the /var filesystems are shared with the boot environment.
+        if [[ ${_mountpoint} == /var || ${_mountpoint} == /var/* ]]; then
+            _readonly+=(${_mountpoint})
+        fi
+    elif [ -z "${_src}" ]; then
+        _readonly+=(${_mountpoint})
+    elif [[ ${_mountpoint} == ${_src}/* ]]; then
+        _readonly+=(${_mountpoint#${_src}})
+    fi
+done
+
+readonly-hint() {
+    local _mountpoint=$1
+    local _dataset=$(mounted-dataset ${_src}${_mountpoint})
+
+    if [ -n "${_dataset}" ]; then
+        echo "${_mountpoint} is read-only ('zfs set readonly=off ${_dataset}', and back afterwards)"
+    else
+        echo "${_mountpoint} is mounted read-only"
+    fi
+}
+
+# FreeBSD-runtime installs /.profile and /.cshrc as hard links to the copies
+# in /root, which cannot cross filesystems. In a boot environment the
+# separate /root is not mounted and the links land in the clone's own /root,
+# under the dataset that hides them.
+if [ "${_mode}" != "be" ] && is-mount-point ${_src}/root; then
+    refuse "${_src}/root is a separate filesystem: installing the hard links /.profile and /.cshrc would fail halfway"
+fi
+
+if [ ${#refusals[@]} -gt 0 ] && ! is-yes ${_analysis_only}; then
+    for _refusal in ${refusals[@]}; do
+        warning "${_refusal}"
+    done
+
+    error "Refusing to convert; -f overrides the checks above"
+fi
+
+# ---------------------------------------------------------------------------
+# Plan.
+
+# install -n exits 1 whenever there is something to do, so judge by what it
+# printed.
+_plan=$(${_apkg[@]} install -n -U -r ${REPO_NAME} ${_packages[@]} 2>&1) || true
+
+_package_count=$(echo "${_plan}" | awk -F': ' '/Number of packages to be installed/ { print $2 }')
+
+if [ -z "${_package_count}" ]; then
+    error "pkg cannot resolve the selected packages:\n${_plan}"
+fi
+
+message "-----------------------------------------------------------------"
+
+case ${_mode} in
+    be)
+        message "Mode:        new boot environment ${BOOTENV_NAME}, cloned from the running system"
+        if is-yes ${BOOTENV_TEMPORARY}; then
+            message "             activated for the next boot only"
+        fi
+        ;;
+    destdir)
+        message "Mode:        in place on ${DESTDIR}"
+        ;;
+    live)
+        message "Mode:        in place on the running system"
+        ;;
+esac
+
+message "System:      ${_osrelease} (FreeBSD_version ${_local_osversion})"
+
+if [ -n "${_kernel_release}" ] && [ "${_kernel_release}" != "${_osrelease}" ]; then
+    message "Kernel:      ${_kernel_release}"
+fi
+
+message "Packages:    ${_remote_version} (FreeBSD_version ${_remote_osversion:-unknown})"
+message "Repository:  ${REPO_URL}"
+message "Keys:        ${_fingerprints}"
+
+for _component in ${_selected[@]}; do
+    message "Component:   ${(r:10:)_component} ${_reason[${_component}]:-}"
+done
+
+if [ -n "${_kernel_package}" ]; then
+    message "Kernel:      ${_kernel_package}"
+fi
+
+message "Install:     ${_package_count:-?} packages"
+
+if [ -n "${_patch_note}" ]; then
+    message "             ${_patch_note}"
+fi
+
+echo "${_plan}" | grep -E 'to be downloaded|more space' | while read _line; do
+    message "             ${_line}"
+done
+
+if is-yes ${VERBOSE}; then
+    for _package in ${_packages[@]}; do
+        message "             ${_package}"
+    done
+fi
+
+message "-----------------------------------------------------------------"
+
+# Warnings that do not block.
+
+if [ -n "${_kernel_release}" ] && [ "${_kernel_release%%-*}" != "${_version}" ]; then
+    warning "Installed kernel (${_kernel_release}) and userland (${_osrelease}) differ; is a reboot pending?"
+fi
+
+if [ -z "${_src}" ] && [ -e /boot/kernel/kernel ] && ! is-jailed \
+    && [ "$(sysctl -n kern.bootfile)" != "/boot/kernel/kernel" ]; then
+    warning "The running kernel is $(sysctl -n kern.bootfile), not /boot/kernel/kernel"
+fi
+
+if [ -n "${_jail_jid}" ]; then
+    warning "Jail ${_jail_jid} is running on ${DESTDIR}: its services keep running from the replaced files until it restarts, and there will be no automatic rollback"
+fi
+
+if [ "${_mode}" = "live" ] && [ -n "${SSH_CONNECTION:-}" ] && [ -z "${TMUX:-}" ] && [ -z "${STY:-}" ]; then
+    warning "Connected over SSH outside tmux or screen: a dropped connection during the installation leaves the system half converted"
+fi
+
+if [ "${_mode}" = "be" ]; then
+    warning "Changes made to the running system after the boot environment is created are not carried over"
+fi
+
+for _mountpoint in ${_readonly[@]}; do
+    case ${_mountpoint} in
+        /usr/local|/usr/local/*|/usr/home|/usr/home/*|/home|/home/*|/usr/ports|/usr/ports/*|/usr/obj|/usr/obj/*)
+            ;;
+        *)
+            warning "$(readonly-hint ${_mountpoint}): fatal if the packages install anything under it"
+            ;;
+    esac
+done
+
+if [ ${#refusals[@]} -gt 0 ]; then
+    for _refusal in ${refusals[@]}; do
+        warning "Would refuse: ${_refusal}"
+    done
+fi
+
+if is-yes ${DRY_RUN}; then
+    message "Dry run, nothing changed."
+    exit 0
+fi
+
+# ===========================================================================
+# Fetch only: fill the package cache through the throwaway configuration.
+
+if is-yes ${FETCH_ONLY}; then
+    _attempt=1
+
+    until ${_apkg[@]} install --fetch-only -y -U -r ${REPO_NAME} ${_packages[@]}; do
+        if [ ${_attempt} -ge ${FETCH_RETRIES} ]; then
+            error "Cannot download the packages"
+        fi
+
+        warning "Download failed (attempt ${_attempt} of ${FETCH_RETRIES}), retrying in 10 seconds"
+        sleep 10
+        _attempt=$((_attempt + 1))
+    done
+
+    message "Packages downloaded."
+    exit 0
+fi
+
+# In a boot environment, the package database must be the clone's own: on
+# one of the shared /var filesystems, registering the packages would change
+# the running system's. Checked again inside the clone below.
+if [ "${_mode}" = "be" ]; then
+    _pkgdb_path=$(pkg config PKG_DBDIR 2> /dev/null) || _pkgdb_path="/var/db/pkg"
+    _real_dbdir=$(realpath -q ${_pkgdb_path}) || _real_dbdir=${_pkgdb_path}
+
+    if [ "$(df ${_real_dbdir} | awk 'NR == 2 { print $1 }')" != "$(df / | awk 'NR == 2 { print $1 }')" ]; then
+        error "Package database ${_real_dbdir} is not on the root dataset, a boot environment cannot hold it"
+    fi
+fi
+
+if ! confirm "Convert ${_src:-the running system} to pkgbase?"; then
+    message "Cancelled."
+    exit 1
+fi
+
+# The analysis database would otherwise be cloned into the boot environment.
+rm -r -f ${_tmp_dir}
+_tmp_dir=""
+
+# ===========================================================================
+# Prepare the target.
+
+if [ "${_mode}" = "be" ]; then
+    if bectl list -H | awk -v n="${BOOTENV_NAME}" '$1 == n { found = 1 } END { exit !found }'; then
+        error "Boot environment ${BOOTENV_NAME} already exists"
+    fi
+
+    message "Creating boot environment ${BOOTENV_NAME}"
+
+    # Recursive, so a boot environment with child datasets is cloned whole.
+    bectl create -r ${BOOTENV_NAME}
+    _be_created="yes"
+
+    _be_mount=$(mktemp -d /tmp/${SCRIPT_NAME}.be.XXXXXX)
+
+    bectl mount ${BOOTENV_NAME} ${_be_mount} > /dev/null
+    _be_mounted="yes"
+
+    _target=${_be_mount}
+
+    # The boot environment shares the /var filesystems that are not part of
+    # the root dataset with the running system; the packages install files
+    # there too, so the chroot needs to see them where they really are. A
+    # filesystem mounted from inside a jail is listed with its jail-relative
+    # path, which resolves to nothing out here.
+    _var_mounts=( ${(f)"$(mount -p | awk '$2 ~ "^/var(/|$)" { print $2 }')"} )
+
+    for _mountpoint in ${_var_mounts[@]}; do
+        if [ ! -d ${_mountpoint} ]; then
+            continue
+        fi
+
+        if [ ! -d ${_target}${_mountpoint} ]; then
+            warning "Skipping ${_mountpoint} (missing in the boot environment)"
+            continue
+        fi
+
+        mount -t nullfs ${_mountpoint} ${_target}${_mountpoint}
+        _mounts+=(${_target}${_mountpoint})
+
+        # Destroying the boot environment does not undo what pkg writes
+        # here, so keep a way back.
+        _dataset=$(mounted-dataset ${_mountpoint})
+
+        if [ -n "${_dataset}" ]; then
+            zfs snapshot ${_dataset}@${SCRIPT_NAME}-${_stamp}
+            _var_snapshots+=(${_dataset}@${SCRIPT_NAME}-${_stamp})
+        fi
+    done
+
+    mount -t devfs devfs ${_target}/dev
+    _mounts+=(${_target}/dev)
+
+    # The package database must be the clone's own. If /var/db/pkg sits on
+    # one of the shared filesystems, registering the packages would change
+    # the running system's database. Resolved inside the chroot, so an
+    # absolute symlink is followed the way pkg will follow it.
+    _pkgdb_path=$(pkg -c ${_target} config PKG_DBDIR 2> /dev/null) || _pkgdb_path="/var/db/pkg"
+
+    _real_dbdir=$(chroot ${_target} realpath -q ${_pkgdb_path}) \
+        || error "Package database ${_pkgdb_path} cannot be resolved in the boot environment"
+
+    _root_fs=$(df ${_target} | awk 'NR == 2 { print $1 }')
+    _pkgdb_fs=$(df ${_target}${_real_dbdir} | awk 'NR == 2 { print $1 }')
+
+    if [ "${_root_fs}" != "${_pkgdb_fs}" ]; then
+        error "Package database ${_real_dbdir} (${_pkgdb_fs}) is outside the boot environment (${_root_fs})"
+    fi
+else
+    _target=${DESTDIR}
+
+    _dataset=$(mounted-dataset ${_target:-/})
+
+    if [ -n "${_dataset}" ]; then
+        message "Snapshotting ${_dataset} (recursive)"
+        zfs snapshot -r ${_dataset}@${SCRIPT_NAME}-${_stamp}
+        _snapshot=${_dataset}@${SCRIPT_NAME}-${_stamp}
+    else
+        warning "${_target:-/} is not a ZFS dataset of its own: no snapshot to roll back to"
+    fi
+
+    if [ "${_mode}" = "destdir" ]; then
+        if [ -n "${_snapshot}" ] && [ -z "${_jail_jid}" ] && ! is-yes ${KEEP_FAILED}; then
+            _auto_rollback="yes"
+
+            # The rollback covers the dataset and its children only. Anything
+            # else mounted inside (another dataset, a nullfs mount) would keep
+            # its changes, possibly the package database among them.
+            mount -p | while read _dev _mountpoint _fstype _rest; do
+                if [[ ${_mountpoint} != ${_target}/* ]]; then
+                    continue
+                fi
+
+                case ${_fstype} in
+                    devfs|fdescfs|procfs|linprocfs|linsysfs)
+                        continue
+                        ;;
+                esac
+
+                if [ "${_fstype}" != "zfs" ] || [[ ${_dev} != ${_dataset}/* ]]; then
+                    warning "${_mountpoint} is not part of ${_dataset}: no automatic rollback"
+                    _auto_rollback="no"
+                fi
+            done
+        fi
+
+        if ! is-mounted ${_target}/dev; then
+            mount -t devfs devfs ${_target}/dev
+            _mounts+=(${_target}/dev)
+        fi
+    fi
+
+    if ! is-yes ${_auto_rollback}; then
+        _continue_on_error="yes"
+    fi
+fi
+
+_tpkg=(pkg)
+
+if [ -n "${_target}" ]; then
+    _tpkg=(pkg -c ${_target})
+fi
+
+if is-yes ${_ignore_osversion}; then
+    _tpkg+=(-o IGNORE_OSVERSION=yes)
+fi
+
+# ---------------------------------------------------------------------------
+# Record the state to compare against, and to restore from.
+
+_report_dir=${_target}${REPORT_ROOT}/${_stamp}
+mkdir -p -m 0700 ${_report_dir}
+touch ${_report_dir}/started
+
+if [ "${_mode}" = "be" ]; then
+    message "Report directory: ${REPORT_ROOT}/${_stamp} (in the boot environment)"
+else
+    message "Report directory: ${_report_dir}"
+fi
+
+{
+    echo "osrelease=${_osrelease}"
+    echo "osversion=${_local_osversion}"
+    echo "repository=${REPO_URL}"
+    echo "components=${_selected[*]}"
+    echo "packages=${_packages[*]}"
+} > ${_report_dir}/plan.txt
+
+tar -C ${_target:-/} -c -p -f ${_report_dir}/etc.tar etc
+
+for _file in ${(z)PRESERVE_FILES}; do
+    if [ -f ${_target}/${_file} ]; then
+        mkdir -p ${_report_dir}/preserve/${_file:h}
+        cp -p ${_target}/${_file} ${_report_dir}/preserve/${_file}
+    fi
+done
+
+awk -F: '!/^#/ && NF { print $1 }' ${_target}/etc/master.passwd | sort > ${_report_dir}/users.before
+awk -F: '!/^#/ && NF { print $1 }' ${_target}/etc/group | sort > ${_report_dir}/groups.before
+
+for _file in /usr/sbin/sshd /usr/libexec/sshd-session; do
+    if [ -f ${_target}${_file} ]; then
+        echo "$(sha256 -q ${_target}${_file}) ${_file}"
+    fi
+done > ${_report_dir}/sshd.before
+
+# ---------------------------------------------------------------------------
+# Repository configuration: the FreeBSD-base block in the same file the rest
+# of bsdkit uses, pinned to the repository found above.
+
+_repo_file=${_target}${BSDKIT_PKGBASE_REPO_FILE}
+
+if [ "${_mode}" != "be" ]; then
+    if [ -f ${_repo_file} ]; then
+        _repo_backup=${_report_dir}/repo.conf
+        cp -p ${_repo_file} ${_repo_backup}
+    else
+        _repo_backup="absent"
+    fi
+
+    _pkgdb_path=$(${_tpkg[@]} config PKG_DBDIR 2> /dev/null) || _pkgdb_path="/var/db/pkg"
+    _pkgdb_dir=${_target}${_pkgdb_path}
+
+    # Written to from out here: no symlink may lead outside the target.
+    _prefix=${_target}
+
+    for _part in ${(s:/:)_pkgdb_path}; do
+        _prefix=${_prefix}/${_part}
+
+        if [ -L ${_prefix} ]; then
+            error "${_prefix} is a symlink, refusing to back up the package database through it"
+        fi
+    done
+
+    # Database and WAL files together, as nothing else uses pkg now (pkg
+    # holds its own lock while it runs). No database at all is recorded as
+    # an empty directory, so a restore removes the one registration creates.
+    _pkgdb_backup=${_report_dir}/pkgdb
+    mkdir -p ${_pkgdb_backup}
+
+    for _file in local.sqlite local.sqlite-wal local.sqlite-shm; do
+        if [ -f ${_pkgdb_dir}/${_file} ]; then
+            cp -p ${_pkgdb_dir}/${_file} ${_pkgdb_backup}/
+        fi
+    done
+fi
+
+message "Pointing ${REPO_NAME} at ${REPO_URL}"
+
+set-pkgbase-repo-url ${_repo_file} ${REPO_URL} ${_major} ${_fingerprints}
+
+message "Updating the ${REPO_NAME} catalogue"
+
+run-logged ${_tpkg[@]} update -f -r ${REPO_NAME}
+
+# ---------------------------------------------------------------------------
+# Download separately, so a network problem is retried before anything is
+# registered.
+
+message "Downloading packages"
+
+_attempt=1
+
+until run-logged ${_tpkg[@]} install --fetch-only -y -U -r ${REPO_NAME} ${_packages[@]}; do
+    if [ ${_attempt} -ge ${FETCH_RETRIES} ]; then
+        error "Cannot download the packages"
+    fi
+
+    warning "Download failed (attempt ${_attempt} of ${FETCH_RETRIES}), retrying in 10 seconds"
+    sleep 10
+    _attempt=$((_attempt + 1))
+done
+
+# ---------------------------------------------------------------------------
+# Register: the database now lists every package and its files, and the
+# pristine configuration files pkg will merge against. No file is written.
+
+message "Registering packages"
+
+run-logged ${_tpkg[@]} install --register-only -y -U -r ${REPO_NAME} ${_packages[@]}
+
+# The sets are metapackages: what has to be installed is everything they
+# pulled in, not just their names.
+_registered=( ${(f)"$(${_tpkg[@]} query -g '%n' 'FreeBSD-*')"} )
+
+${_tpkg[@]} query -g '%Fp' 'FreeBSD-*' | sort -u > ${_report_dir}/files.txt
+${_tpkg[@]} query -g '%D' 'FreeBSD-*' | sort -u > ${_report_dir}/dirs.txt
+
+under-packaged-path() {
+    # True if a packaged file or directory lies at or beneath a path.
+    awk -v p="$1" '$0 == p || index($0, p "/") == 1 { found = 1; exit } END { exit !found }' \
+        ${_report_dir}/files.txt ${_report_dir}/dirs.txt
+}
+
+for _mountpoint in ${_readonly[@]}; do
+    if under-packaged-path ${_mountpoint}; then
+        error "$(readonly-hint ${_mountpoint}), and the packages install files there"
+    fi
+done
+
+message "Registered ${#_registered[@]} packages, $(wc -l < ${_report_dir}/files.txt | tr -d ' ') files"
+
+# Files the packages bring that are not there now: components left out of
+# the build (src.conf WITHOUT_*), or removed by hand.
+while read _file; do
+    if [ ! -e "${_target}${_file}" ] && [ ! -L "${_target}${_file}" ]; then
+        echo ${_file}
+    fi
+done < ${_report_dir}/files.txt > ${_report_dir}/added.txt
+
+_added_count=$(wc -l < ${_report_dir}/added.txt | tr -d ' ')
+
+if [ ${_added_count} -gt 0 ]; then
+    warning "${_added_count} packaged files are not present now and will be added (see added.txt)"
+
+    if is-yes ${VERBOSE}; then
+        head -n 50 ${_report_dir}/added.txt | while read _file; do
+            message "    ${_file}"
+        done
+    fi
+fi
+
+# Packaged files under /etc that are symlinks here: pkg replaces them with
+# the regular files, silently dropping whatever they pointed to.
+_etc_symlinks=()
+
+grep '^/etc/' ${_report_dir}/files.txt | while read _file; do
+    if [ -L "${_target}${_file}" ] && (( ! ${KNOWN_ETC_SYMLINKS[(Ie)${_file}]} )); then
+        _etc_symlinks+=(${_file})
+    fi
+done
+
+if [ ${#_etc_symlinks[@]} -gt 0 ]; then
+    for _file in ${_etc_symlinks[@]}; do
+        warning "Symlink would be replaced by a regular file: ${_file} -> $(readlink ${_target}${_file})"
+    done
+
+    if ! is-yes ${FORCE}; then
+        error "Packaged files under /etc are symlinks here; -f replaces them"
+    fi
+fi
+
+# In a boot environment, filesystems that are neither part of the clone nor
+# shared with it hide whatever the packages install beneath them. The
+# repository file is one such path: under a separate /usr/local it is
+# written again, on the real filesystem, once the conversion is verified.
+_repo_hidden="no"
+
+if [ "${_mode}" = "be" ]; then
+    _root_dataset=$(mounted-dataset /)
+
+    mount -p | while read _dev _mountpoint _fstype _rest; do
+        case ${_fstype} in
+            zfs|ufs|nullfs)
+                ;;
+            *)
+                continue
+                ;;
+        esac
+
+        if [ "${_mountpoint}" = "/" ] || [[ ${_mountpoint} == /var || ${_mountpoint} == /var/* ]]; then
+            continue
+        fi
+
+        if [[ ${_mountpoint} == ${_target} || ${_mountpoint} == ${_target}/* || ${_mountpoint} == /tmp/${SCRIPT_NAME}.* ]]; then
+            continue
+        fi
+
+        # Children of the boot environment are cloned with it.
+        if [ -n "${_root_dataset}" ] && [[ ${_dev} == ${_root_dataset}/* ]]; then
+            continue
+        fi
+
+        if [[ ${BSDKIT_PKGBASE_REPO_FILE} == ${_mountpoint}/* ]]; then
+            _repo_hidden="yes"
+        fi
+
+        if under-packaged-path ${_mountpoint}; then
+            warning "${_mountpoint} is a separate filesystem: the files the packages install under it stay in the boot environment, hidden by it"
+        fi
+    done
+fi
+
+# ===========================================================================
+# Point of no return for an in-place conversion: from here on the files on
+# disk change.
+
+_ponr="yes"
+
+if [ "${_mode}" = "live" ] || [ -n "${_jail_jid}" ]; then
+    # A dropped terminal or an impatient ^C halfway through would leave the
+    # system half converted. pkg inherits the ignored signals.
+    trap '' HUP INT TERM PIPE
+fi
+
+message "Installing packages"
+
+post-step "installing the packages" \
+    run-logged ${_tpkg[@]} install -f -y -U -r ${REPO_NAME} ${_registered[@]}
+
+# ---------------------------------------------------------------------------
+# Restore what the conversion must not change.
+
+preserve-file() {
+    local _file=$1
+    local _saved=${_report_dir}/preserve/${_file}
+    local _path=${_target}/${_file}
+
+    if [ ! -f ${_saved} ]; then
+        return 0
+    fi
+
+    if [ -f ${_path} ] && cmp -s ${_saved} ${_path}; then
+        return 0
+    fi
+
+    case ${_file} in
+        etc/master.passwd|etc/group)
+            # New system accounts are fine; lost or altered ones are not.
+            if [ -f ${_path} ] && [ -z "$(comm -23 <(sort ${_saved}) <(sort ${_path}))" ]; then
+                message "Entries added to /${_file}: $(comm -13 <(sort ${_saved}) <(sort ${_path}) | cut -d: -f1 | xargs)"
+                return 0
+            fi
+            ;;
+    esac
+
+    if [ -f ${_path} ]; then
+        cp -p ${_path} ${_path}.pkgbasify
+        warning "pkg changed /${_file}: restored the original, its version is in /${_file}.pkgbasify"
+    else
+        warning "pkg removed /${_file}: restored the original"
+    fi
+
+    cp -p ${_saved} ${_path}
+}
+
+for _file in ${(z)PRESERVE_FILES}; do
+    post-step "restoring /${_file}" preserve-file ${_file}
+done
+
+post-step "rebuilding the password database" \
+    pwd_mkdb -d ${_target}/etc -p ${_target}/etc/master.passwd
+
+post-step "rebuilding the login class database" \
+    cap_mkdb ${_target}/etc/login.conf
+
+if [ -f ${_target}/etc/services ]; then
+    post-step "rebuilding the services database" \
+        services_mkdb -q -o ${_target}/var/db/services.db ${_target}/etc/services
+fi
+
+if [ -n "${_kernel_package}" ] && [ -d ${_target}/boot/kernel ]; then
+    if ! kldxref ${_target}/boot/kernel; then
+        # The loader copes without hints; a stale file is worse.
+        rm -f ${_target}/boot/kernel/linker.hints
+    fi
+fi
+
+# New sshd binaries with the old daemon still running: the next login forks
+# a session binary that no longer matches the listener. Done first, before
+# the slow verification, while the signals are still ignored.
+for _file in /usr/sbin/sshd /usr/libexec/sshd-session; do
+    if [ -f ${_target}${_file} ]; then
+        echo "$(sha256 -q ${_target}${_file}) ${_file}"
+    fi
+done > ${_report_dir}/sshd.after
+
+_sshd_cmd=()
+
+if [ "${_mode}" = "live" ]; then
+    _sshd_cmd=(env)
+elif [ -n "${_jail_jid}" ]; then
+    _sshd_cmd=(jexec ${_jail_jid})
+fi
+
+if [ ${#_sshd_cmd[@]} -gt 0 ] && ! cmp -s ${_report_dir}/sshd.before ${_report_dir}/sshd.after \
+    && ${_sshd_cmd[@]} service sshd status > /dev/null 2>&1; then
+    if ${_sshd_cmd[@]} /usr/sbin/sshd -t; then
+        message "Restarting sshd"
+        post-step "restarting sshd" ${_sshd_cmd[@]} service sshd restart
+    else
+        warning "sshd -t fails: NOT restarting sshd. Fix the configuration and restart it before logging out."
+        _post_failed="yes"
+    fi
+fi
+
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap - PIPE
+
+# ===========================================================================
+# Verify.
+
+_failures=()
+
+# Ownership alone proves little (registration grants it before any file is
+# written); every packaged file must also be there and match its checksum.
+_owned_checks=(/bin/sh /usr/bin/uname)
+
+if [ -n "${_kernel_package}" ]; then
+    _owned_checks+=(/boot/kernel/kernel)
+fi
+
+for _file in ${_owned_checks[@]}; do
+    if ! ${_tpkg[@]} which -q ${_file} > /dev/null 2>&1; then
+        _failures+=("${_file} is not owned by any package")
+    fi
+done
+
+while read _file; do
+    if [ ! -e "${_target}${_file}" ] && [ ! -L "${_target}${_file}" ]; then
+        echo ${_file}
+    fi
+done < ${_report_dir}/files.txt > ${_report_dir}/missing.txt
+
+_missing_count=$(wc -l < ${_report_dir}/missing.txt | tr -d ' ')
+
+if [ ${_missing_count} -gt 0 ]; then
+    _failures+=("${_missing_count} packaged files are missing (see missing.txt)")
+fi
+
+awk -F: '!/^#/ && NF { print $1 }' ${_target}/etc/master.passwd | sort > ${_report_dir}/users.after
+awk -F: '!/^#/ && NF { print $1 }' ${_target}/etc/group | sort > ${_report_dir}/groups.after
+
+_lost_users=$(comm -23 ${_report_dir}/users.before ${_report_dir}/users.after | xargs)
+_lost_groups=$(comm -23 ${_report_dir}/groups.before ${_report_dir}/groups.after | xargs)
+
+if [ -n "${_lost_users}" ]; then
+    _failures+=("users lost: ${_lost_users}")
+fi
+
+if [ -n "${_lost_groups}" ]; then
+    _failures+=("groups lost: ${_lost_groups}")
+fi
+
+message "Checking installed files against the packages"
+
+${_tpkg[@]} check -s -q -x '^FreeBSD-' > ${_report_dir}/check.txt 2>&1 || true
+
+# Configuration files are expected to differ (they keep local changes), as
+# are files on the /var filesystems the running system keeps using. Any
+# other mismatch means a file was not written.
+awk '
+    {
+        path = $NF
+        if (path ~ "^/(etc|root|var)/" || path ~ "^/\\.(cshrc|profile)$" || path ~ "^/boot/(loader\\.conf|device\\.hints)$")
+            next
+        print
+    }
+' ${_report_dir}/check.txt > ${_report_dir}/check-fatal.txt || true
+
+_mismatch_count=$(grep -c . ${_report_dir}/check.txt || true)
+_fatal_count=$(grep -c . ${_report_dir}/check-fatal.txt || true)
+
+if [ ${_mismatch_count} -gt ${_fatal_count} ]; then
+    message "$((_mismatch_count - _fatal_count)) configuration files differ from the packages, as expected (see check.txt)"
+fi
+
+if [ ${_fatal_count} -gt 0 ]; then
+    _failures+=("${_fatal_count} files do not match their packages (see check-fatal.txt)")
+
+    head -n 20 ${_report_dir}/check-fatal.txt | while read _line; do
+        warning "    ${_line}"
+    done
+fi
+
+# The converted system must still run. Only where its binaries can be
+# trusted: a boot environment is a clone of this host; a jail's are not run
+# out here.
+if [ "${_mode}" != "destdir" ]; then
+    if ! chroot ${_target:-/} /bin/sh -c true; then
+        _failures+=("/bin/sh does not run in the converted system")
+    elif [[ ${_remote_osversion} == <-> ]] && [ "$(chroot ${_target:-/} /usr/bin/uname -U)" != "${_remote_osversion}" ]; then
+        _failures+=("uname -U does not report ${_remote_osversion} in the converted system")
+    fi
+fi
+
+find ${_target}/etc ${_target}/boot ${_target}/root -name '*.pkgnew' \
+    -newer ${_report_dir}/started 2> /dev/null > ${_report_dir}/pkgnew.txt || true
+
+if [ -s ${_report_dir}/pkgnew.txt ]; then
+    warning "Configuration files pkg could not merge (the new version is next to them):"
+
+    while read _file; do
+        warning "    ${_file#${_target}}"
+    done < ${_report_dir}/pkgnew.txt
+fi
+
+report-orphans() {
+    # Files in base directories that no package owns: left over from older
+    # releases, or put there by hand. Information only.
+    ${_tpkg[@]} query -a '%Fp' | sort -u > ${_report_dir}/owned.txt
+
+    local _dir
+
+    for _dir in ${ORPHAN_DIRS[@]}; do
+        if [ -d ${_target}${_dir} ]; then
+            find ${_target}${_dir} \( -type f -o -type l \) | sed -e "s|^${_target}||"
+        fi
+    done | sort -u | comm -23 - ${_report_dir}/owned.txt > ${_report_dir}/orphans.txt
+
+    local _count=$(wc -l < ${_report_dir}/orphans.txt | tr -d ' ')
+
+    if [ ${_count} -gt 0 ]; then
+        message "${_count} files in base directories belong to no package (see orphans.txt)"
+    fi
+}
+
+report-orphans || warning "Could not list the files no package owns"
+
+if [ ${#_failures[@]} -gt 0 ]; then
+    for _failure in ${_failures[@]}; do
+        warning "Verification failed: ${_failure}"
+    done
+
+    if is-yes ${_continue_on_error}; then
+        _post_failed="yes"
+    else
+        error "Conversion failed verification"
+    fi
+fi
+
+if ! is-yes ${_post_failed}; then
+    _converted="yes"
+    touch ${_report_dir}/completed
+fi
+
+# ===========================================================================
+# Finish.
+
+if [ "${_mode}" = "be" ]; then
+    _report_note="${REPORT_ROOT}/${_stamp} in the new boot environment"
+
+    if is-yes ${_repo_hidden}; then
+        message "Pointing ${REPO_NAME} at ${REPO_URL} in ${BSDKIT_PKGBASE_REPO_FILE}, a filesystem shared with the boot environment"
+        set-pkgbase-repo-url ${BSDKIT_PKGBASE_REPO_FILE} ${REPO_URL} ${_major} ${_fingerprints} \
+            || warning "Could not write ${BSDKIT_PKGBASE_REPO_FILE}; copy it from the boot environment"
+    fi
+
+    # From here on nothing may discard the converted boot environment
+    # (_converted is set): failures only leave it to be activated by hand.
+    for ((i=${#_mounts[@]}; i>=1; i--)); do
+        if is-mount-point ${_mounts[i]}; then
+            umount -f ${_mounts[i]} || true
+        fi
+    done
+
+    _mounts=()
+
+    bectl umount -f ${BOOTENV_NAME} || true
+    _be_mounted="no"
+    rmdir ${_be_mount} 2> /dev/null || true
+    _be_mount=""
+
+    _activate=(bectl activate)
+
+    if is-yes ${BOOTENV_TEMPORARY}; then
+        _activate+=(-t)
+    fi
+
+    ${_activate[@]} ${BOOTENV_NAME} || error "Could not activate ${BOOTENV_NAME}"
+
+    _done="yes"
+
+    bectl list
+
+    message "Conversion complete. Reboot into ${BOOTENV_NAME} to use it."
+
+    if is-yes ${BOOTENV_TEMPORARY}; then
+        message "It is active for the next boot only: once it works, run 'bectl activate ${BOOTENV_NAME}'."
+    fi
+
+    message "The previous boot environment is untouched and remains the way back."
+else
+    _report_note="${_target}${REPORT_ROOT}/${_stamp}"
+
+    if is-yes ${_post_failed}; then
+        error "The conversion finished with errors; the report is in ${_report_note}"
+    fi
+
+    _done="yes"
+
+    message "Conversion complete."
+
+    if [ -n "${_snapshot}" ]; then
+        message "The state before the conversion is in ${_snapshot} (recursive); destroy it once satisfied."
+    fi
+
+    if [ "${_mode}" = "live" ]; then
+        message "Reboot to run the new kernel and restart every service on the packaged files."
+    elif [ -n "${_jail_jid}" ]; then
+        message "Restart jail ${_jail_jid} to run every service on the packaged files."
+    fi
+fi
+
+message "Report: ${_report_note}"
+message "The boot loader on the EFI partition is not updated; 'bsdkit upgrade-loader' does that."
+
+if [ ${#_var_snapshots[@]} -gt 0 ]; then
+    message "Snapshots of the shared /var datasets, to destroy once satisfied: ${_var_snapshots[*]}"
+    _var_snapshots=()
+fi
