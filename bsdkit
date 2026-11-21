@@ -3598,6 +3598,10 @@ upgrade-os-pkg() {
     ${BSDKIT_SRCDIR}/libexec/bsdkit-upgrade-os-pkg "$@"
 }
 
+pkgbasify() {
+    ${BSDKIT_SRCDIR}/libexec/bsdkit-pkgbasify "$@"
+}
+
 delete-old-files() {
     ${BSDKIT_SRCDIR}/libexec/bsdkit-delete-old-files "$@"
 }
