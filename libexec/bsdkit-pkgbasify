@@ -556,7 +556,8 @@ fi
 # a symlink planted in a jail's root must not lead it outside.
 if [ -n "${DESTDIR}" ]; then
     for _path in etc etc/ssh tmp var var/db var/db/pkg usr usr/local usr/local/etc \
-        usr/local/etc/pkg usr/local/etc/pkg/repos ${(z)PRESERVE_FILES}; do
+        usr/local/etc/pkg usr/local/etc/pkg/repos ${BSDKIT_PKGBASE_REPO_FILE#/} \
+        ${REPORT_ROOT#/} ${(z)PRESERVE_FILES}; do
         if [ -L ${DESTDIR}/${_path} ]; then
             error "${DESTDIR}/${_path} is a symlink, refusing to write through it"
         fi
@@ -654,6 +655,13 @@ if [ -n "${DESTDIR}" ]; then
     _jail_jid=$(jls jid path 2> /dev/null | awk -v p="${DESTDIR}" '$2 == p && !n++ { print $1 }') || _jail_jid=""
 fi
 
+if [ -n "${_jail_jid}" ]; then
+    # Besides the services left running on replaced files: the host writes
+    # into the tree while the jail's own root can swap a path for a symlink
+    # under it. Stopped, the jail also gets the automatic rollback.
+    refuse "Jail ${_jail_jid} is running on ${DESTDIR}: stop it first"
+fi
+
 # The analysis runs against the system as it is now; in BE mode the boot
 # environment is a clone of it.
 _src=${DESTDIR}
@@ -703,6 +711,12 @@ case ${_install_type} in
         _incomplete=()
 
         for _marker in ${_src}${REPORT_ROOT}/*/started(N); do
+            # Copies of failed boot environment runs are history, not a
+            # conversion of this root.
+            if [[ ${_marker:h} == *.failed ]]; then
+                continue
+            fi
+
             if [ ! -e ${_marker:h}/completed ]; then
                 _incomplete+=(${_marker:h})
             fi
@@ -839,7 +853,14 @@ fi
 
 _patch_note=""
 
-case $(pkg version -t ${_remote_version} ${_local_pkgversion}) in
+# Snapshot versions (base_latest) do not compare with release ones.
+_patch_cmp="="
+
+if [[ ${_branch} == (RELEASE|BETA*|RC*) ]]; then
+    _patch_cmp=$(pkg version -t ${_remote_version} ${_local_pkgversion})
+fi
+
+case ${_patch_cmp} in
     "<")
         refuse "Repository packages (${_remote_version}) are older than the system (${_local_pkgversion}): the conversion would downgrade it"
         ;;
@@ -1094,6 +1115,18 @@ if [ "${_mode}" != "be" ] && is-mount-point ${_src}/root; then
     refuse "${_src}/root is a separate filesystem: installing the hard links /.profile and /.cshrc would fail halfway"
 fi
 
+# In a boot environment, the package database must be the clone's own: on
+# one of the shared /var filesystems, registering the packages would change
+# the running system's. Checked again inside the clone below.
+if [ "${_mode}" = "be" ]; then
+    _pkgdb_path=$(pkg config PKG_DBDIR 2> /dev/null) || _pkgdb_path="/var/db/pkg"
+    _real_dbdir=$(realpath -q ${_pkgdb_path}) || _real_dbdir=${_pkgdb_path}
+
+    if [ "$(df ${_real_dbdir} | awk 'NR == 2 { print $1 }')" != "$(df / | awk 'NR == 2 { print $1 }')" ]; then
+        error "Package database ${_real_dbdir} is not on the root dataset, a boot environment cannot hold it"
+    fi
+fi
+
 if [ ${#refusals[@]} -gt 0 ] && ! is-yes ${_analysis_only}; then
     for _refusal in ${refusals[@]}; do
         warning "${_refusal}"
@@ -1180,7 +1213,7 @@ if [ -z "${_src}" ] && [ -e /boot/kernel/kernel ] && ! is-jailed \
 fi
 
 if [ -n "${_jail_jid}" ]; then
-    warning "Jail ${_jail_jid} is running on ${DESTDIR}: its services keep running from the replaced files until it restarts, and there will be no automatic rollback"
+    warning "Jail ${_jail_jid} is running on ${DESTDIR}: its services keep running from the replaced files until it restarts, there is no automatic rollback, and the jail can change the tree under the host's writes"
 fi
 
 if [ "${_mode}" = "live" ] && [ -n "${SSH_CONNECTION:-}" ] && [ -z "${TMUX:-}" ] && [ -z "${STY:-}" ]; then
@@ -1230,18 +1263,6 @@ if is-yes ${FETCH_ONLY}; then
 
     message "Packages downloaded."
     exit 0
-fi
-
-# In a boot environment, the package database must be the clone's own: on
-# one of the shared /var filesystems, registering the packages would change
-# the running system's. Checked again inside the clone below.
-if [ "${_mode}" = "be" ]; then
-    _pkgdb_path=$(pkg config PKG_DBDIR 2> /dev/null) || _pkgdb_path="/var/db/pkg"
-    _real_dbdir=$(realpath -q ${_pkgdb_path}) || _real_dbdir=${_pkgdb_path}
-
-    if [ "$(df ${_real_dbdir} | awk 'NR == 2 { print $1 }')" != "$(df / | awk 'NR == 2 { print $1 }')" ]; then
-        error "Package database ${_real_dbdir} is not on the root dataset, a boot environment cannot hold it"
-    fi
 fi
 
 if ! confirm "Convert ${_src:-the running system} to pkgbase?"; then
@@ -1503,9 +1524,16 @@ ${_tpkg[@]} query -g '%Fp' 'FreeBSD-*' | sort -u > ${_report_dir}/files.txt
 ${_tpkg[@]} query -g '%D' 'FreeBSD-*' | sort -u > ${_report_dir}/dirs.txt
 
 under-packaged-path() {
-    # True if a packaged file or directory lies at or beneath a path.
-    awk -v p="$1" '$0 == p || index($0, p "/") == 1 { found = 1; exit } END { exit !found }' \
-        ${_report_dir}/files.txt ${_report_dir}/dirs.txt
+    # True if a packaged file (or, without "files", directory) lies at or
+    # beneath a path.
+    local -a _lists
+    _lists=(${_report_dir}/files.txt)
+
+    if [ "${2:-}" != "files" ]; then
+        _lists+=(${_report_dir}/dirs.txt)
+    fi
+
+    awk -v p="$1" '$0 == p || index($0, p "/") == 1 { found = 1 } END { exit !found }' ${_lists[@]}
 }
 
 for _mountpoint in ${_readonly[@]}; do
@@ -1591,7 +1619,9 @@ if [ "${_mode}" = "be" ]; then
             _repo_hidden="yes"
         fi
 
-        if under-packaged-path ${_mountpoint}; then
+        # Files only: empty packaged directories such as /tmp or /usr/src
+        # are mount points on any ordinary layout.
+        if under-packaged-path ${_mountpoint} files; then
             warning "${_mountpoint} is a separate filesystem: the files the packages install under it stay in the boot environment, hidden by it"
         fi
     done
@@ -1640,13 +1670,22 @@ preserve-file() {
             ;;
     esac
 
+    # Never write through a symlink: in a jail's root it could point
+    # anywhere on the host. rm, then cp, creates the files afresh.
+    if [ -L ${_path} ] || [ -L ${_path}.pkgbasify ]; then
+        warning "/${_file} or /${_file}.pkgbasify is a symlink, not restoring it"
+        return 1
+    fi
+
     if [ -f ${_path} ]; then
+        rm -f ${_path}.pkgbasify
         cp -p ${_path} ${_path}.pkgbasify
         warning "pkg changed /${_file}: restored the original, its version is in /${_file}.pkgbasify"
     else
         warning "pkg removed /${_file}: restored the original"
     fi
 
+    rm -f ${_path}
     cp -p ${_saved} ${_path}
 }
 
