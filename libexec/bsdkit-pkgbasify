@@ -320,7 +320,12 @@ _done="no"
 
 restore-before-ponr() {
     # Undo the only two things changed before the force install: the
-    # repository configuration and the package database.
+    # repository configuration and the package database. Nothing was
+    # converted, so the run is not one to resume either.
+    if [ -n "${_report_dir}" ] && [ -e ${_report_dir}/started ]; then
+        mv ${_report_dir}/started ${_report_dir}/aborted
+    fi
+
     if [ -n "${_repo_backup}" ]; then
         if [ "${_repo_backup}" = "absent" ]; then
             rm -f ${_repo_file}
@@ -355,6 +360,26 @@ rollback-snapshot() {
     local _child
 
     local _failed="no"
+    local _newer
+
+    # A snapshot newer than ours (a periodic one, taken during the run)
+    # makes zfs rollback fail on that dataset only. Rolling back the others
+    # would leave a tree that is part converted, part not: check them all
+    # first, and roll back either everything or nothing.
+    zfs list -H -o name -r ${_dataset} | while read _child; do
+        if ! zfs list -H -o name ${_child}@${_name} > /dev/null 2>&1; then
+            continue
+        fi
+
+        _newer=$(zfs list -H -t snapshot -o name -s createtxg -d 1 ${_child} \
+            | awk -v s="${_child}@${_name}" 'f && !n++ { print } $1 == s { f = 1 }') || _newer=""
+
+        if [ -n "${_newer}" ]; then
+            warning "ROLLBACK NOT DONE: ${_newer} is newer than @${_name}, and nothing was rolled back."
+            warning "Destroy the snapshots newer than @${_name} under ${_dataset}, then roll back each dataset to @${_name} by hand."
+            return 1
+        fi
+    done
 
     zfs list -H -o name -r ${_dataset} | while read _child; do
         if zfs list -H -o name ${_child}@${_name} > /dev/null 2>&1; then
@@ -694,10 +719,27 @@ _orphans_moved=0
 _orphans_kept=0
 _orphans_modules="no"    # a kernel module was moved: linker.hints is stale
 
+needed-by-local() {
+    # Libraries the ELF files under /usr/local link against. pkg does not
+    # record base system libraries among a package's requirements, so an
+    # old libcrypto.so.30 under a port built on 14 is not in %B. readelf
+    # only reads the files, those of a jail's root included.
+    {
+        find ${_target}/usr/local -type f \( -perm -u+x -o -name '*.so*' \) -print0 2> /dev/null \
+            | xargs -0 readelf -d 2> /dev/null || true
+    } | sed -n -e 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' | sort -u
+}
+
 load-orphan-context() {
     local _file
 
-    _orphan_needed=( ${(f)"$(${_tpkg[@]} query -a '%B' 2> /dev/null | sort -u)"} ) || _orphan_needed=()
+    # Without the list every old library would look unused: fail instead.
+    _orphan_needed=( ${(f)"$(${_tpkg[@]} query -a '%B' | sort -u)"} ) || return 1
+
+    if grep -Eq '\.so\.[0-9]' ${_report_dir}/orphans.txt; then
+        _orphan_needed+=( ${(f)"$(needed-by-local)"} ) || return 1
+    fi
+
     _orphan_config=""
 
     for _file in ${_target}/boot/loader.conf ${_target}/boot/loader.conf.local \
@@ -708,17 +750,24 @@ load-orphan-context() {
         fi
     done
 
-    # lib32 or the tests installed from the sets and never converted: every
-    # file there is an orphan, and none of them is stale.
+    # Components installed from the sets and never converted (left out
+    # with -x, or a custom kernel's debug files): every file there is an
+    # orphan, and none of them is stale. Each is told by one file it
+    # always has.
+    local _probe
     _orphan_unpackaged=()
 
-    if [ -e ${_target}/usr/lib32/libc.so.7 ] && ! ${_tpkg[@]} which -q /usr/lib32/libc.so.7 > /dev/null 2>&1; then
-        _orphan_unpackaged+=(/usr/lib32)
-    fi
+    for _probe in /usr/lib32:/usr/lib32/libc.so.7 \
+                  /usr/tests:/usr/tests/Kyuafile \
+                  /usr/lib/debug:/usr/lib/debug/lib/libc.so.7.debug \
+                  /usr/lib/debug/boot:/usr/lib/debug/boot/kernel/kernel.debug \
+                  /usr/lib/debug/usr/lib32:/usr/lib/debug/usr/lib32/libc.so.7.debug; do
+        _file=${_probe#*:}
 
-    if [ -e ${_target}/usr/tests/Kyuafile ] && ! ${_tpkg[@]} which -q /usr/tests/Kyuafile > /dev/null 2>&1; then
-        _orphan_unpackaged+=(/usr/tests)
-    fi
+        if [ -e ${_target}${_file} ] && ! ${_tpkg[@]} which -q ${_file} > /dev/null 2>&1; then
+            _orphan_unpackaged+=(${_probe%%:*})
+        fi
+    done
 
     _orphans_moved=0
     _orphans_kept=0
@@ -786,7 +835,9 @@ orphan-keep-reason() {
             return 0
         fi
 
-        if print -r -- "${_orphan_config}" | grep -Eq "(^|[^A-Za-z0-9_])${_name}(_load|_name|\.ko)?([^A-Za-z0-9_]|\$)"; then
+        # Not through a pipe: grep -q stops reading at the first match, and
+        # under pipefail the writer's SIGPIPE would read as no match.
+        if grep -Eq "(^|[^A-Za-z0-9_])${_name}(_load|_name|\.ko)?([^A-Za-z0-9_]|\$)" <<< "${_orphan_config}"; then
             echo "named in loader.conf or rc.conf"
             return 0
         fi
@@ -796,7 +847,7 @@ orphan-keep-reason() {
             return 0
         fi
     elif [[ ${_name} == *.so.<-> || ${_name} == *.so.<->.* ]] && (( ${_orphan_needed[(Ie)${_name}]} )); then
-        echo "needed by installed packages (pkg shlib -R ${_name})"
+        echo "needed by installed packages or by software in /usr/local"
         return 0
     fi
 
@@ -889,9 +940,11 @@ fi
 # The host writes to these paths directly (backups, restores, pwd_mkdb), so
 # a symlink planted in a jail's root must not lead it outside.
 if [ -n "${DESTDIR}" ]; then
-    for _path in etc etc/ssh tmp var var/db var/db/pkg usr usr/local usr/local/etc \
-        usr/local/etc/pkg usr/local/etc/pkg/repos ${BSDKIT_PKGBASE_REPO_FILE#/} \
-        ${REPORT_ROOT#/} ${(z)PRESERVE_FILES}; do
+    # dev is mounted on, login.conf.db is rewritten in place by cap_mkdb,
+    # and the orphan directories are scanned and moved from.
+    for _path in dev etc etc/ssh etc/login.conf.db tmp var var/db var/db/pkg usr usr/local \
+        usr/local/etc usr/local/etc/pkg usr/local/etc/pkg/repos ${BSDKIT_PKGBASE_REPO_FILE#/} \
+        ${REPORT_ROOT#/} ${(z)PRESERVE_FILES} boot usr/lib/debug ${ORPHAN_DIRS[@]#/}; do
         if [ -L ${DESTDIR}/${_path} ]; then
             error "${DESTDIR}/${_path} is a symlink, refusing to write through it"
         fi
@@ -992,7 +1045,9 @@ if is-yes ${CHECK_ONLY}; then
         pkgbase)
             ;;
         mixed)
-            warning "${_target:-/} is partially converted: the files not converted yet show up as belonging to no package"
+            if ! converted-without-kernel "${_target}"; then
+                warning "${_target:-/} is partially converted: the files not converted yet show up as belonging to no package"
+            fi
             ;;
         *)
             error "${_target:-/} is not managed by pkgbase; convert it first"
@@ -1043,7 +1098,7 @@ if is-yes ${CHECK_ONLY}; then
 
     check-contents
     list-orphans
-    load-orphan-context
+    load-orphan-context || error "Cannot tell which of the files no package owns are still in use"
 
     if [ -s ${_report_dir}/orphans.txt ]; then
         if is-yes ${PURGE_ORPHANS}; then
@@ -1196,6 +1251,25 @@ if [[ ${_local_osversion} != <-> ]]; then
 fi
 
 _install_type=$(get-install-type ${_src})
+_incomplete=()
+
+converted-without-kernel() {
+    # A conversion that left the kernel out on purpose (-x kernel, a custom
+    # kernel) looks mixed to get-install-type: /bin/sh is owned, the kernel
+    # is not. The plan of the last completed run tells the two apart.
+    local _plan
+    local _last=""
+
+    for _plan in ${1}${REPORT_ROOT}/*/plan.txt(N); do
+        if [[ ${_plan:h} != *.failed ]] && [ -e ${_plan:h}/completed ]; then
+            _last=${_plan}
+        fi
+    done
+
+    [ -n "${_last}" ] && [ -f ${_last} ] && [ ! -L ${_last} ] || return 1
+
+    grep -q '^components=' ${_last} && ! grep -Eq '^components=(.* )?kernel( |$)' ${_last}
+}
 
 case ${_install_type} in
     tarball)
@@ -1204,12 +1278,10 @@ case ${_install_type} in
         # Registration comes before the files are written, so a conversion
         # that stopped halfway also looks like pkgbase here. Its report
         # directory has "started" but not "completed".
-        _incomplete=()
-
         for _marker in ${_src}${REPORT_ROOT}/*/started(N); do
             # Copies of failed boot environment runs are history, not a
-            # conversion of this root.
-            if [[ ${_marker:h} == *.failed ]]; then
+            # conversion of this root; so are runs a later one finished.
+            if [[ ${_marker:h} == *.failed ]] || [ -e ${_marker:h}/superseded ]; then
                 continue
             fi
 
@@ -1221,7 +1293,7 @@ case ${_install_type} in
         # -f resumes only a conversion that is known to be unfinished: on a
         # converted system it is passed for its other overrides, and must
         # not turn into a reinstall of the whole base system.
-        if [ ${#_incomplete[@]} -eq 0 ] && [ "${_install_type}" = "pkgbase" ]; then
+        if [ ${#_incomplete[@]} -eq 0 ] && { [ "${_install_type}" = "pkgbase" ] || converted-without-kernel "${_src}" }; then
             message "${_src:-/} is already managed by pkgbase, nothing to do (-C checks it)."
             exit 0
         elif is-yes ${FORCE}; then
@@ -1432,6 +1504,13 @@ for _component in $(split-list "${EXCLUDE_COMPONENTS}"); do
     _selected=( ${_selected:#${_component}} )
 done
 
+# The kernel's debug files belong to the kernel package being converted;
+# without it they would be installed for a kernel left as it is.
+if (( ${_selected[(Ie)kernel-dbg]} && ! ${_selected[(Ie)kernel]} )); then
+    warning "Leaving out kernel-dbg: the kernel is not converted"
+    _selected=( ${_selected:#kernel-dbg} )
+fi
+
 if (( ! ${_selected[(Ie)base]} )); then
     error "The base component cannot be left out"
 fi
@@ -1450,7 +1529,7 @@ fi
 
 _kernel_package=""
 
-if (( ${_selected[(Ie)kernel]} || ${_selected[(Ie)kernel-dbg]} )); then
+if (( ${_selected[(Ie)kernel]} )); then
     _ident=$(kernel-ident "${_src}")
 
     if [ -n "${_ident}" ] && (( ${_remote_packages[(Ie)FreeBSD-kernel-${(L)_ident}]} )); then
@@ -1881,11 +1960,24 @@ if is-yes ${_ignore_osversion}; then
     _tpkg+=(-o IGNORE_OSVERSION=yes)
 fi
 
+# A directory's root (a jail's) controls its own repository files, and one
+# of them could redefine ${REPO_NAME} with another URL or no signature
+# checks. pkg reads only the block written below instead.
+if [ "${_mode}" = "destdir" ]; then
+    _tmp_dir=$(mktemp -d ${_target}/tmp/${SCRIPT_NAME}.XXXXXX)
+    set-pkgbase-repo-url ${_tmp_dir}/repos/${REPO_NAME}.conf ${REPO_URL} ${_major} ${_fingerprints}
+    _tpkg+=(-R ${_tmp_dir#${_target}}/repos)
+fi
+
 # ---------------------------------------------------------------------------
 # Record the state to compare against, and to restore from.
 
 _report_dir=${_target}${REPORT_ROOT}/${_stamp}
-mkdir -p -m 0700 ${_report_dir}
+mkdir -p -m 0700 ${_target}${REPORT_ROOT}
+# Without -p, so that it fails on anything already there: under a jail's
+# root, a symlink planted at this name would send the report, and the
+# database backup in it, wherever it points.
+mkdir -m 0700 ${_report_dir}
 touch ${_report_dir}/started
 
 if [ "${_mode}" = "be" ]; then
@@ -1904,15 +1996,45 @@ fi
 
 tar -C ${_target:-/} -c -p -f ${_report_dir}/etc.tar etc
 
+# On a resume the files may already have been changed by pkg: the
+# reference is what the first unfinished run recorded before it started.
+_origin=""
+
+if is-yes ${_resume} && [ ${#_incomplete[@]} -gt 0 ]; then
+    _origin=${_target}${_incomplete[1]#${_src}}
+    message "Comparing against the state recorded in ${_incomplete[1]#${_src}}"
+fi
+
+origin-file() {
+    # Print the copy of $1 (relative to the report directory) in the
+    # origin run, if it is a regular file reached through no symlink: the
+    # copies are restored over the target's files, and under a jail's root
+    # a symlink would restore a host file into it.
+    local _copy=${_origin}/$1
+
+    [ -n "${_origin}" ] && [ -f ${_copy} ] || return 1
+    [ "$(realpath ${_copy})" = "$(realpath ${_target}${REPORT_ROOT})/${_origin:t}/$1" ] || return 1
+
+    echo ${_copy}
+}
+
 for _file in ${(z)PRESERVE_FILES}; do
-    if [ -f ${_target}/${_file} ]; then
+    if _copy=$(origin-file preserve/${_file}); then
+        mkdir -p ${_report_dir}/preserve/${_file:h}
+        cp -p ${_copy} ${_report_dir}/preserve/${_file}
+    elif [ -f ${_target}/${_file} ]; then
         mkdir -p ${_report_dir}/preserve/${_file:h}
         cp -p ${_target}/${_file} ${_report_dir}/preserve/${_file}
     fi
 done
 
-awk -F: '!/^#/ && NF { print $1 }' ${_target}/etc/master.passwd | sort > ${_report_dir}/users.before
-awk -F: '!/^#/ && NF { print $1 }' ${_target}/etc/group | sort > ${_report_dir}/groups.before
+for _list in users:master.passwd groups:group; do
+    if _copy=$(origin-file ${_list%%:*}.before); then
+        cp ${_copy} ${_report_dir}/${_list%%:*}.before
+    else
+        awk -F: '!/^#/ && NF { print $1 }' ${_target}/etc/${_list#*:} | sort > ${_report_dir}/${_list%%:*}.before
+    fi
+done
 
 for _file in /usr/sbin/sshd /usr/libexec/sshd-session; do
     if [ -f ${_target}${_file} ]; then
@@ -2116,7 +2238,7 @@ fi
 
 _ponr="yes"
 
-if [ "${_mode}" = "live" ] || [ -n "${_jail_jid}" ]; then
+if [ "${_mode}" = "live" ] || [ -n "${_jail_jid}" ] || is-yes ${_continue_on_error}; then
     # A dropped terminal or an impatient ^C halfway through would leave the
     # system half converted. pkg inherits the ignored signals.
     trap '' HUP INT TERM PIPE
@@ -2328,7 +2450,7 @@ move-orphans() {
     local _file
     local _reason
 
-    load-orphan-context
+    load-orphan-context || return 1
 
     for _file in ${(f)"$(ordered-orphans)"}; do
         if _reason=$(orphan-keep-reason ${_file}); then
@@ -2360,6 +2482,14 @@ fi
 if ! is-yes ${_post_failed}; then
     _converted="yes"
     touch ${_report_dir}/completed
+
+    for _dir in ${_incomplete[@]}; do
+        _dir=${_target}${_dir#${_src}}
+
+        if [ -d ${_dir} ] && [ ! -L ${_dir} ]; then
+            touch ${_dir}/superseded
+        fi
+    done
 fi
 
 # ===========================================================================
