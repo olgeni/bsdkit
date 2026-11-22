@@ -45,3 +45,45 @@
   when: cert_pem_check.stdout == "different" or cert_pem_check.stdout == "source_only"
   notify:
     - certctl_rehash
+
+# certctl moved the distrusted certificates from blacklisted to untrusted.
+# The old directory only holds the links an earlier rehash generated, so
+# it goes once the new one exists; a real file in it (a certificate
+# distrusted by hand) keeps it in place until it is moved over.
+- name: Check if /etc/ssl/untrusted exists
+  stat:
+    path: /etc/ssl/untrusted
+  register: stat_etc_ssl_untrusted
+
+- name: Check if /etc/ssl/blacklisted exists
+  stat:
+    path: /etc/ssl/blacklisted
+  register: stat_etc_ssl_blacklisted
+
+- name: Find files in /etc/ssl/blacklisted that are not symlinks
+  find:
+    paths: /etc/ssl/blacklisted
+    file_type: file
+  register: find_etc_ssl_blacklisted
+  when:
+    - stat_etc_ssl_untrusted.stat.isdir | default(false)
+    - stat_etc_ssl_blacklisted.stat.isdir | default(false)
+
+- name: Remove legacy /etc/ssl/blacklisted
+  file:
+    path: /etc/ssl/blacklisted
+    state: absent
+  when:
+    - stat_etc_ssl_untrusted.stat.isdir | default(false)
+    - stat_etc_ssl_blacklisted.stat.isdir | default(false)
+    - find_etc_ssl_blacklisted.matched == 0
+  notify:
+    - certctl_rehash
+
+- name: Report certificates left in /etc/ssl/blacklisted
+  debug:
+    msg: "/etc/ssl/blacklisted holds files that are not links; move them to /etc/ssl/untrusted, then run 'certctl rehash': {{ find_etc_ssl_blacklisted.files | map(attribute='path') | join(', ') }}"
+  when:
+    - stat_etc_ssl_untrusted.stat.isdir | default(false)
+    - stat_etc_ssl_blacklisted.stat.isdir | default(false)
+    - find_etc_ssl_blacklisted.matched > 0
