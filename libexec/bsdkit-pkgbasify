@@ -1011,8 +1011,20 @@ if is-yes ${CHECK_ONLY}; then
         _tpkg=(pkg -c ${_target} -o IGNORE_OSVERSION=yes)
     fi
 
-    _report_dir=${_target}${REPORT_ROOT}/${_stamp}-check
-    mkdir -p ${_report_dir}
+    # Moving files out of a running jail races with the jail's root, which
+    # can swap a directory for a symlink between the check and the move.
+    if [ -n "${_target}" ] && is-yes ${PURGE_ORPHANS}; then
+        _jail_jid=$(jls jid path 2> /dev/null | awk -v p="${_target}" '$2 == p && !n++ { print $1 }') || _jail_jid=""
+
+        if [ -n "${_jail_jid}" ]; then
+            error "Jail ${_jail_jid} is running on ${_target}: stop it first"
+        fi
+    fi
+
+    # On the host, not under the target: nothing in the report is written
+    # through paths the target's root controls.
+    _report_dir=${REPORT_ROOT}/${_stamp}-check
+    mkdir -p -m 0700 ${REPORT_ROOT} ${_report_dir}
 
     _kernel_package=$(${_tpkg[@]} which -q /boot/kernel/kernel 2> /dev/null) || _kernel_package=""
 
