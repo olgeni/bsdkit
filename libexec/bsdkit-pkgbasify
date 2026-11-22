@@ -723,9 +723,20 @@ needed-by-local() {
     # Libraries the ELF files under /usr/local link against. pkg does not
     # record base system libraries among a package's requirements, so an
     # old libcrypto.so.30 under a port built on 14 is not in %B. readelf
-    # only reads the files, those of a jail's root included.
+    # only reads the files, those of a jail's root included. In a boot
+    # environment a separate /usr/local dataset is not in the clone: the
+    # host's is the one it will use.
+    whence -p readelf > /dev/null 2>&1 || return 1
+
+    local -a _dirs
+    _dirs=(${_target}/usr/local)
+
+    if [ "${_mode}" = "be" ]; then
+        _dirs+=(/usr/local)
+    fi
+
     {
-        find ${_target}/usr/local -type f \( -perm -u+x -o -name '*.so*' \) -print0 2> /dev/null \
+        find ${_dirs[@]} -type f \( -perm -u+x -o -name '*.so*' \) -print0 2> /dev/null \
             | xargs -0 readelf -d 2> /dev/null || true
     } | sed -n -e 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' | sort -u
 }
@@ -776,16 +787,17 @@ load-orphan-context() {
 
 orphan-keep-reason() {
     # Print why an orphan must stay in place and return 0, or return 1 if
-    # nothing suggests it is still in use:
+    # nothing shows it is still in use. A file in a base directory that no
+    # package owns is taken to be an old file, scripts and firmware
+    # included; it stays only for:
     #
-    # - lib32 or the tests installed without packages;
-    # - shared libraries that installed packages still link against (an
-    #   old libcrypto.so.30 under a port built on 14);
-    # - files that are neither ELF objects nor archives, outside
-    #   /usr/tests: a script in /usr/sbin is as likely a local addition as
-    #   a leftover;
-    # - kernel modules that are loaded, named in loader.conf or rc.conf,
-    #   or firmware, which drivers load by name on demand;
+    # - components installed without packages (lib32, the tests, debug
+    #   files of a component that was not converted);
+    # - shared libraries that installed packages or software in
+    #   /usr/local still link against (an old libcrypto.so.30 under a
+    #   port built on 14);
+    # - kernel modules that are loaded, or named in loader.conf or
+    #   rc.conf;
     # - symlinks that still resolve (/usr/bin/python).
     #
     # Symlinks resolve inside the target, one level: base.txz's links point
@@ -794,7 +806,6 @@ orphan-keep-reason() {
     local _name=${_file:t}
     local _dir
     local _link
-    local _magic
 
     for _dir in ${_orphan_unpackaged[@]}; do
         if [[ ${_file} == ${_dir}/* ]]; then
@@ -830,11 +841,6 @@ orphan-keep-reason() {
 
         _name=${_name%.ko}
 
-        if [[ ${_name} == *ucode* || ${_name} == *pnvm* || ${_name} == *fw* || ${_name} == *firmware* ]]; then
-            echo "firmware, loaded by its driver on demand"
-            return 0
-        fi
-
         # Not through a pipe: grep -q stops reading at the first match, and
         # under pipefail the writer's SIGPIPE would read as no match.
         if grep -Eq "(^|[^A-Za-z0-9_])${_name}(_load|_name|\.ko)?([^A-Za-z0-9_]|\$)" <<< "${_orphan_config}"; then
@@ -848,14 +854,6 @@ orphan-keep-reason() {
         fi
     elif [[ ${_name} == *.so.<-> || ${_name} == *.so.<->.* ]] && (( ${_orphan_needed[(Ie)${_name}]} )); then
         echo "needed by installed packages or by software in /usr/local"
-        return 0
-    fi
-
-    _magic=$(head -c 7 ${_target}${_file} 2> /dev/null | tr -d '\0') || _magic=""
-
-    # /usr/tests holds nothing but the test suite, scripts included.
-    if [[ ${_file} != /usr/tests/* && ${_magic} != $'\x7f'ELF* && ${_magic} != '!<arch>' ]]; then
-        echo "not a binary, possibly a local addition"
         return 0
     fi
 
@@ -913,6 +911,24 @@ finish-orphans() {
         message "Left ${_orphans_kept} of them in place (see orphans-kept.txt):"
         list-lines message ${_report_dir}/orphans-kept.txt
     fi
+}
+
+converted-without-kernel() {
+    # A conversion that left the kernel out on purpose (-x kernel, a custom
+    # kernel) looks mixed to get-install-type: /bin/sh is owned, the kernel
+    # is not. The plan of the last completed run tells the two apart.
+    local _plan
+    local _last=""
+
+    for _plan in ${1}${REPORT_ROOT}/*/plan.txt(N); do
+        if [[ ${_plan:h} != *.failed ]] && [ -e ${_plan:h}/completed ]; then
+            _last=${_plan}
+        fi
+    done
+
+    [ -n "${_last}" ] && [ -f ${_last} ] && [ ! -L ${_last} ] || return 1
+
+    grep -q '^components=' ${_last} && ! grep -Eq '^components=(.* )?kernel( |$)' ${_last}
 }
 
 # ===========================================================================
@@ -1253,24 +1269,6 @@ fi
 _install_type=$(get-install-type ${_src})
 _incomplete=()
 
-converted-without-kernel() {
-    # A conversion that left the kernel out on purpose (-x kernel, a custom
-    # kernel) looks mixed to get-install-type: /bin/sh is owned, the kernel
-    # is not. The plan of the last completed run tells the two apart.
-    local _plan
-    local _last=""
-
-    for _plan in ${1}${REPORT_ROOT}/*/plan.txt(N); do
-        if [[ ${_plan:h} != *.failed ]] && [ -e ${_plan:h}/completed ]; then
-            _last=${_plan}
-        fi
-    done
-
-    [ -n "${_last}" ] && [ -f ${_last} ] && [ ! -L ${_last} ] || return 1
-
-    grep -q '^components=' ${_last} && ! grep -Eq '^components=(.* )?kernel( |$)' ${_last}
-}
-
 case ${_install_type} in
     tarball)
         ;;
@@ -1278,10 +1276,20 @@ case ${_install_type} in
         # Registration comes before the files are written, so a conversion
         # that stopped halfway also looks like pkgbase here. Its report
         # directory has "started" but not "completed".
+        # A completed run finishes every unfinished one before it, whether
+        # it resumed them or converted from scratch after they stopped.
+        _last_completed=""
+
+        for _marker in ${_src}${REPORT_ROOT}/*/completed(N); do
+            if [[ ${_marker:h} != *.failed ]]; then
+                _last_completed=${_marker:h:t}
+            fi
+        done
+
         for _marker in ${_src}${REPORT_ROOT}/*/started(N); do
             # Copies of failed boot environment runs are history, not a
-            # conversion of this root; so are runs a later one finished.
-            if [[ ${_marker:h} == *.failed ]] || [ -e ${_marker:h}/superseded ]; then
+            # conversion of this root.
+            if [[ ${_marker:h} == *.failed ]] || [[ ! ${_marker:h:t} > ${_last_completed} ]]; then
                 continue
             fi
 
@@ -2000,7 +2008,9 @@ tar -C ${_target:-/} -c -p -f ${_report_dir}/etc.tar etc
 # reference is what the first unfinished run recorded before it started.
 _origin=""
 
-if is-yes ${_resume} && [ ${#_incomplete[@]} -gt 0 ]; then
+# With a jail running on it (only past -f), its root could swap a copy
+# for a symlink between the check below and the copy.
+if is-yes ${_resume} && [ ${#_incomplete[@]} -gt 0 ] && [ -z "${_jail_jid}" ]; then
     _origin=${_target}${_incomplete[1]#${_src}}
     message "Comparing against the state recorded in ${_incomplete[1]#${_src}}"
 fi
@@ -2020,6 +2030,10 @@ origin-file() {
 
 for _file in ${(z)PRESERVE_FILES}; do
     if _copy=$(origin-file preserve/${_file}); then
+        if [ -f ${_target}/${_file} ] && ! cmp -s ${_copy} ${_target}/${_file}; then
+            warning "/${_file} differs from the copy recorded before the conversion started; that copy is restored if pkg changes it"
+        fi
+
         mkdir -p ${_report_dir}/preserve/${_file:h}
         cp -p ${_copy} ${_report_dir}/preserve/${_file}
     elif [ -f ${_target}/${_file} ]; then
@@ -2482,14 +2496,6 @@ fi
 if ! is-yes ${_post_failed}; then
     _converted="yes"
     touch ${_report_dir}/completed
-
-    for _dir in ${_incomplete[@]}; do
-        _dir=${_target}${_dir#${_src}}
-
-        if [ -d ${_dir} ] && [ ! -L ${_dir} ]; then
-            touch ${_dir}/superseded
-        fi
-    done
 fi
 
 # ===========================================================================
