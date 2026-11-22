@@ -1642,8 +1642,22 @@ fi
 
 message "Installing packages"
 
+_log_mark=$(wc -l < ${_report_dir}/pkg.log | tr -d ' ')
+
 post-step "installing the packages" \
     run-logged ${_tpkg[@]} install -f -y -U -r ${REPO_NAME} ${_registered[@]}
+
+# The packages' own messages scroll by among a thousand lines of progress;
+# they are kept and repeated at the end. pkg prints them after the last
+# package, each after a "=====" line.
+awk -v mark=${_log_mark} '
+    NR <= mark { next }
+    /^=====$/ { inmsg = 1; next }
+    inmsg && /^\[ *[0-9]+\/[0-9]+\]/ { inmsg = 0 }
+    inmsg { print }
+' ${_report_dir}/pkg.log > ${_report_dir}/messages.txt || true
+
+_pkg_messages=( "${(@f)$(< ${_report_dir}/messages.txt)}" )
 
 # ---------------------------------------------------------------------------
 # Restore what the conversion must not change.
@@ -2030,6 +2044,14 @@ else
     elif [ -n "${_jail_jid}" ]; then
         message "Restart jail ${_jail_jid} to run every service on the packaged files."
     fi
+fi
+
+if [ -n "${(j::)_pkg_messages[@]}" ]; then
+    message "Messages from the packages (also in messages.txt in the report):"
+
+    for _line in "${_pkg_messages[@]}"; do
+        message "    ${_line}"
+    done
 fi
 
 message "Report: ${_report_note}"
