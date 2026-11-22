@@ -171,7 +171,8 @@ installed unless asked for.
 from the system's, a kernel that is not one of the packaged ones (it is
 replaced), packaged files under /etc that are symlinks, low disk space, a
 separate /root filesystem in place, src over a VCS checkout. It also
-resumes a conversion that stopped halfway.
+finishes a conversion that stopped halfway or left the system partially
+converted; on a system already converted it does nothing.
 EOF
     exit ${1:-64}
 }
@@ -1205,16 +1206,19 @@ case ${_install_type} in
             fi
         done
 
-        if is-yes ${FORCE}; then
+        # -f resumes only a conversion that is known to be unfinished: on a
+        # converted system it is passed for its other overrides, and must
+        # not turn into a reinstall of the whole base system.
+        if [ ${#_incomplete[@]} -eq 0 ] && [ "${_install_type}" = "pkgbase" ]; then
+            message "${_src:-/} is already managed by pkgbase, nothing to do (-C checks it)."
+            exit 0
+        elif is-yes ${FORCE}; then
             warning "Resuming the conversion of ${_src:-/}: every registered FreeBSD-* package is installed again"
             _resume="yes"
         elif [ ${#_incomplete[@]} -gt 0 ]; then
             error "A conversion of ${_src:-/} did not complete (${_incomplete[-1]#${_src}}); run again with -f to finish it"
-        elif [ "${_install_type}" = "mixed" ]; then
-            error "${_src:-/} is partially converted (some base files are owned by packages, others are not); -f finishes the conversion"
         else
-            message "${_src:-/} is already managed by pkgbase, nothing to do."
-            exit 0
+            error "${_src:-/} is partially converted (some base files are owned by packages, others are not); -f finishes the conversion"
         fi
         ;;
     *)
