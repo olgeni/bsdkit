@@ -1871,6 +1871,12 @@ report-orphans() {
     local _dir
 
     for _dir in ${ORPHAN_DIRS[@]}; do
+        # Without a packaged kernel nothing there is owned, and nothing
+        # there is stale either.
+        if [ "${_dir}" = "/boot/kernel" ] && [ -z "${_kernel_package}" ]; then
+            continue
+        fi
+
         if [ -d ${_target}${_dir} ]; then
             find ${_target}${_dir} \( -type f -o -type l \) | sed -e "s|^${_target}||"
         fi
@@ -1886,13 +1892,21 @@ report-orphans() {
 report-orphans || warning "Could not list the files no package owns"
 
 move-orphans() {
-    # Files base.txz ships that pkgbase puts in a component that was not
-    # selected: the 32-bit loader, ldd32, a few hundred files under
-    # /usr/tests. Nothing will ever update them again, so they go into the
-    # report directory, where they can be put back from. Never from
-    # /boot/kernel, where a module that is not packaged may still be the
-    # one a loader.conf names. Symlinks only once they point nowhere: one
-    # that still resolves may be a local addition (/usr/bin/python).
+    # Files no package owns are what base.txz ships in components that
+    # were not selected, and on a system upgraded over the years whatever
+    # delete-old-files and delete-old-libs never removed. Nothing will
+    # update them again, so they go into the report directory, where they
+    # can be put back from. Kept in place, and listed with the reason in
+    # orphans-kept.txt:
+    #
+    # - shared libraries that installed packages still link against (an
+    #   old libcrypto.so.30 under a port built on 14);
+    # - files that are neither ELF objects nor archives, outside
+    #   /usr/tests: a script in /usr/sbin is as likely a local addition as
+    #   a leftover;
+    # - kernel modules that are loaded, named in loader.conf or rc.conf,
+    #   or firmware, which drivers load by name on demand;
+    # - symlinks that still resolve (/usr/bin/python).
     if is-yes ${KEEP_ORPHANS}; then
         return 0
     fi
@@ -1910,9 +1924,24 @@ move-orphans() {
 
     local _file
     local _link
+    local _name
+    local _magic
     local _moved=0
-    local -a _links
+    local _kept=0
+    local _modules_moved="no"
+    local _config=""
+    local -a _links _needed
     _links=()
+
+    _needed=( ${(f)"$(${_tpkg[@]} query -a '%B' 2> /dev/null | sort -u)"} ) || _needed=()
+
+    for _file in ${_target}/boot/loader.conf ${_target}/boot/loader.conf.local \
+                 ${_target}/boot/loader.conf.d/*(N) ${_target}/etc/rc.conf \
+                 ${_target}/etc/rc.conf.local ${_target}/etc/rc.conf.d/*(N); do
+        if [ -f ${_file} ] && [ ! -L ${_file} ]; then
+            _config+="$(< ${_file})"$'\n'
+        fi
+    done
 
     retire-orphan() {
         mkdir -p ${_report_dir}/orphans${1:h}
@@ -1923,18 +1952,62 @@ move-orphans() {
         _moved=$((_moved + 1))
     }
 
-    while read _file; do
-        case ${_file} in
-            /boot/kernel/*|/usr/lib32/*)
-                continue
-                ;;
-        esac
+    keep-orphan() {
+        echo "$1: $2" >> ${_report_dir}/orphans-kept.txt
+        _kept=$((_kept + 1))
+    }
 
+    while read _file; do
         if [ -L ${_target}${_file} ]; then
             _links+=(${_file})
-        elif [ -f ${_target}${_file} ]; then
-            retire-orphan ${_file} || return 1
+            continue
         fi
+
+        if [ ! -f ${_target}${_file} ]; then
+            continue
+        fi
+
+        _name=${_file:t}
+
+        if [[ ${_file} == /boot/kernel/* ]]; then
+            # Without a packaged kernel (-x kernel, a custom one) nothing
+            # in /boot/kernel is owned, the kernel itself included.
+            if [ -z "${_kernel_package}" ]; then
+                keep-orphan ${_file} "the kernel is not converted"
+                continue
+            fi
+
+            _name=${_name%.ko}
+
+            if [[ ${_name} == *ucode* || ${_name} == *pnvm* || ${_name} == *fw* || ${_name} == *firmware* ]]; then
+                keep-orphan ${_file} "firmware, loaded by its driver on demand"
+                continue
+            fi
+
+            if print -r -- "${_config}" | grep -Eq "(^|[^A-Za-z0-9_])${_name}(_load|_name|\.ko)?([^A-Za-z0-9_]|\$)"; then
+                keep-orphan ${_file} "named in loader.conf or rc.conf"
+                continue
+            fi
+
+            if [ "${_mode}" != "destdir" ] && kldstat -q -n ${_name}.ko 2> /dev/null; then
+                keep-orphan ${_file} "loaded"
+                continue
+            fi
+        elif [[ ${_name} == *.so.<-> || ${_name} == *.so.<->.* ]] && (( ${_needed[(Ie)${_name}]} )); then
+            keep-orphan ${_file} "needed by installed packages (pkg shlib -R ${_name})"
+            continue
+        fi
+
+        _magic=$(head -c 7 ${_target}${_file} 2> /dev/null | tr -d '\0') || _magic=""
+
+        # /usr/tests holds nothing but the test suite, scripts included.
+        if [[ ${_file} != /usr/tests/* && ${_magic} != $'\x7f'ELF* && ${_magic} != '!<arch>' ]]; then
+            keep-orphan ${_file} "not a binary, possibly a local addition"
+            continue
+        fi
+
+        [[ ${_file} == /boot/kernel/* ]] && _modules_moved="yes"
+        retire-orphan ${_file} || return 1
     done < ${_report_dir}/orphans.txt
 
     # Resolved inside the target, one level: base.txz's links point at a
@@ -1950,11 +2023,30 @@ move-orphans() {
 
         if [ ! -e ${_link} ] && [ ! -L ${_link} ]; then
             retire-orphan ${_file} || return 1
+        else
+            keep-orphan ${_file} "symlink to an existing file"
         fi
     done
 
+    if is-yes ${_modules_moved}; then
+        kldxref ${_target}/boot/kernel || rm -f ${_target}/boot/kernel/linker.hints
+    fi
+
     if [ ${_moved} -gt 0 ]; then
         message "Moved ${_moved} of them to ${_report_dir#${_target}}/orphans (see orphans-moved.txt)"
+    fi
+
+    if [ ${_kept} -gt 0 ]; then
+        message "Left ${_kept} of them in place (see orphans-kept.txt):"
+
+        if is-yes ${VERBOSE}; then
+            cat ${_report_dir}/orphans-kept.txt
+        else
+            head -n 20 ${_report_dir}/orphans-kept.txt
+            [ ${_kept} -le 20 ] || echo "    ..."
+        fi | while read _line; do
+            message "    ${_line}"
+        done
     fi
 }
 
