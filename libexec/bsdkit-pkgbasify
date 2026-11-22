@@ -141,8 +141,9 @@ Convert a base system installed from distribution sets to pkgbase
 
   -b name   Boot environment name (default: pkgbase-<date>)
   -c list   Install exactly these components (comma separated)
-  -C        Check a system already converted: verify the packaged files
-            and list the files in base directories no package owns
+  -C        Check a system already converted: enable the FreeBSD-base
+            repository if it is not, verify the packaged files and list
+            the files in base directories no package owns
   -d dir    Convert the system under dir (a jail root, a mounted disk)
   -e        Require a boot environment (the default for the running system)
   -E        Convert the running system in place, without a boot environment
@@ -306,6 +307,7 @@ _mounts=()               # mount points we created, in mount order
 _snapshot=""             # recursive snapshot of the target, dataset@name
 _var_snapshots=()        # snapshots of the shared /var datasets
 _report_dir=""
+_jail_jid=""             # a jail running on DESTDIR
 _repo_file=""
 _repo_backup=""          # copy of the repository file, or "absent"
 _pkgdb_dir=""
@@ -931,6 +933,97 @@ converted-without-kernel() {
     grep -q '^components=' ${_last} && ! grep -Eq '^components=(.* )?kernel( |$)' ${_last}
 }
 
+read-target-version() {
+    # Nothing under -d is executed on the host: a jail's root controls those
+    # binaries, and running them here as root would be a way out of the jail.
+    # The versions are read as data instead.
+    _osrelease=$(sed -n -e 's/^USERLAND_VERSION="\(.*\)"$/\1/p' ${1}/bin/freebsd-version)   # 15.1-RELEASE-p4
+    _version=${_osrelease%%-*}                 # 15.1
+    _branch=${${_osrelease#*-}%%-*}            # RELEASE
+    _major=${_version%%.*}
+    _minor=${_version#*.}
+
+    if [[ ${_major} != <-> ]] || [[ ${_minor} != <-> ]]; then
+        error "Cannot parse the base system version '${_osrelease}'"
+    fi
+}
+
+default-repo-url() {
+    # The repository for the version read by read-target-version, unless
+    # one was given with -r.
+    [ -z "${REPO_URL}" ] || return 0
+
+    local _abi=$(get-pkgbase-abi ${_version} ${1})
+
+    case ${_branch} in
+        RELEASE|BETA*|RC*)
+            REPO_URL="${BSDKIT_PKGBASE_SITE}/${_abi}/base_release_${_minor}"
+            ;;
+        STABLE|PRERELEASE|CURRENT|ALPHA*)
+            REPO_URL="${BSDKIT_PKGBASE_SITE}/${_abi}/base_latest"
+            ;;
+        *)
+            error "No pkgbase repository for branch ${_branch}; pass one with -r"
+            ;;
+    esac
+}
+
+repo-state() {
+    # How pkg sees FreeBSD-base on the target once /etc/pkg and the
+    # /usr/local overlay are merged: "enabled", "disabled", or "missing"
+    # when no file gives it a url (pkg then leaves it out altogether).
+    ${_tpkg[@]} -vv 2> /dev/null | awk -v repo="${REPO_NAME}" '
+        /^Repositories:/ { inrepos = 1; next }
+        inrepos && $1 == repo ":" { inblock = 1; next }
+        inblock && $1 == "enabled" { state = ($3 ~ /^yes/) ? "enabled" : "disabled" }
+        inblock && $1 == "}" { inblock = 0 }
+        END { print (state == "" ? "missing" : state) }
+    '
+}
+
+check-repo() {
+    # /etc/pkg/FreeBSD.conf ships FreeBSD-base disabled; a converted system
+    # needs it enabled in the overlay, as the conversion leaves it.
+    local _state=$(repo-state)
+    local _file=${_target}${BSDKIT_PKGBASE_REPO_FILE}
+
+    [ "${_state}" != "enabled" ] || return 0
+
+    if [ "${_state}" = "missing" ]; then
+        warning "${REPO_NAME} is not configured in ${BSDKIT_PKGBASE_REPO_FILE} or /etc/pkg"
+    else
+        warning "${REPO_NAME} is disabled: base packages cannot be updated"
+    fi
+
+    read-target-version "${_target}"
+
+    if [ ${_major} -lt 15 ]; then
+        _failures+=("${REPO_NAME} is ${_state}")
+        return 0
+    fi
+
+    default-repo-url "${_target}"
+
+    # Writing into a running jail races with its root, which can swap the
+    # directory for a symlink between the check and the write.
+    if [ -n "${_jail_jid}" ]; then
+        _failures+=("${REPO_NAME} is ${_state}")
+        warning "Jail ${_jail_jid} is running: stop it and run -C again to point ${REPO_NAME} at ${REPO_URL}"
+        return 0
+    fi
+
+    if [ -f ${_file} ]; then
+        cp -p ${_file} ${_report_dir}/repo.conf
+    fi
+
+    message "Pointing ${REPO_NAME} at ${REPO_URL} in ${BSDKIT_PKGBASE_REPO_FILE}"
+    set-pkgbase-repo-url ${_file} ${REPO_URL} ${_major} /usr/share/keys/pkgbase-${_major}
+
+    if [ "$(repo-state)" != "enabled" ]; then
+        _failures+=("${REPO_NAME} is still not enabled after rewriting ${BSDKIT_PKGBASE_REPO_FILE}")
+    fi
+}
+
 # ===========================================================================
 # Mode.
 
@@ -1084,10 +1177,10 @@ if is-yes ${CHECK_ONLY}; then
 
     # Moving files out of a running jail races with the jail's root, which
     # can swap a directory for a symlink between the check and the move.
-    if [ -n "${_target}" ] && is-yes ${PURGE_ORPHANS}; then
+    if [ -n "${_target}" ]; then
         _jail_jid=$(jls jid path 2> /dev/null | awk -v p="${_target}" '$2 == p && !n++ { print $1 }') || _jail_jid=""
 
-        if [ -n "${_jail_jid}" ]; then
+        if [ -n "${_jail_jid}" ] && is-yes ${PURGE_ORPHANS}; then
             error "Jail ${_jail_jid} is running on ${_target}: stop it first"
         fi
     fi
@@ -1105,6 +1198,7 @@ if is-yes ${CHECK_ONLY}; then
 
     _failures=()
 
+    check-repo
     check-missing
 
     if [ -s ${_report_dir}/missing.txt ]; then
@@ -1233,18 +1327,7 @@ _src=${DESTDIR}
 # ===========================================================================
 # What is installed.
 
-# Nothing under -d is executed on the host: a jail's root controls those
-# binaries, and running them here as root would be a way out of the jail.
-# The versions are read as data instead.
-_osrelease=$(sed -n -e 's/^USERLAND_VERSION="\(.*\)"$/\1/p' ${_src}/bin/freebsd-version)   # 15.1-RELEASE-p4
-_version=${_osrelease%%-*}                 # 15.1
-_branch=${${_osrelease#*-}%%-*}            # RELEASE
-_major=${_version%%.*}
-_minor=${_version#*.}
-
-if [[ ${_major} != <-> ]] || [[ ${_minor} != <-> ]]; then
-    error "Cannot parse the base system version '${_osrelease}'"
-fi
+read-target-version "${_src}"
 
 # 14.x has base packages too, but without sets, signed with the ports keys
 # and laid out differently; it was never meant for production, and its
@@ -1347,21 +1430,7 @@ if [ ! -d ${_src}${_fingerprints} ]; then
     error "No base package signing keys in ${_src}${_fingerprints}"
 fi
 
-if [ -z "${REPO_URL}" ]; then
-    _abi=$(get-pkgbase-abi ${_version} ${_src})
-
-    case ${_branch} in
-        RELEASE|BETA*|RC*)
-            REPO_URL="${BSDKIT_PKGBASE_SITE}/${_abi}/base_release_${_minor}"
-            ;;
-        STABLE|PRERELEASE|CURRENT|ALPHA*)
-            REPO_URL="${BSDKIT_PKGBASE_SITE}/${_abi}/base_latest"
-            ;;
-        *)
-            error "No pkgbase repository for branch ${_branch}; pass one with -r"
-            ;;
-    esac
-fi
+default-repo-url "${_src}"
 
 # ===========================================================================
 # Throwaway pkg state for the analysis: a private database holding only the
