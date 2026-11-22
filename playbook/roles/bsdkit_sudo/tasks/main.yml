@@ -21,5 +21,9 @@
     owner: root
     group: wheel
     mode: "0644"
+  # Anchored to the role, not the playbook: a relative path resolves
+  # against the running playbook's directory, so any playbook outside
+  # bsdkit (mr-ansible, say) found nothing here and only warned. realpath
+  # follows the /usr/local/etc/ansible/roles symlinks on installed hosts.
   with_fileglob:
-    - ../ansible/sudoers.d/*
+    - "{{ role_path | realpath }}/../../../ansible/sudoers.d/*"
