@@ -345,7 +345,10 @@ if is-yes ${FETCH_ONLY}; then
 
     _pkg+=(-R ${_fetch_repo_dir#${DESTDIR}})
 else
-    set-pkgbase-repo-url ${_repo_file} ${_repo_url} ${_target_major} ${_fingerprints}
+    # Pinned while the target release differs from the installed one;
+    # reduced to "enabled: yes" when /etc/pkg/FreeBSD.conf already gives
+    # this url and these keys.
+    point-pkgbase-repo ${_repo_file} ${_repo_url} ${_target_major} ${_fingerprints} ${_pkg[@]}
 fi
 
 # The repository URL changed, so the cached catalogue is stale. Without -f pkg
@@ -372,6 +375,11 @@ message "Upgrading base packages"
 ${_pkg[@]} upgrade -y -r FreeBSD-base
 
 _upgrade_done="yes"
+
+# The new release's /etc/pkg/FreeBSD.conf now gives the url and keys
+# pinned above: drop the pin, so the repository follows the system again.
+point-pkgbase-repo ${_repo_file} ${_repo_url} ${_target_major} ${_fingerprints} ${_pkg[@]} \
+    || warning "Could not reduce FreeBSD-base in ${_repo_file#${DESTDIR}}"
 
 if is-yes ${BOOTENV_ENABLE}; then
     cleanup

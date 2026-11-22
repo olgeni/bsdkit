@@ -968,28 +968,52 @@ default-repo-url() {
     esac
 }
 
-repo-state() {
-    # How pkg sees FreeBSD-base on the target once /etc/pkg and the
-    # /usr/local overlay are merged: "enabled", "disabled", or "missing"
-    # when no file gives it a url (pkg then leaves it out altogether).
-    ${_tpkg[@]} -vv 2> /dev/null | awk -v repo="${REPO_NAME}" '
-        /^Repositories:/ { inrepos = 1; next }
-        inrepos && $1 == repo ":" { inblock = 1; next }
-        inblock && $1 == "enabled" { state = ($3 ~ /^yes/) ? "enabled" : "disabled" }
-        inblock && $1 == "}" { inblock = 0 }
-        END { print (state == "" ? "missing" : state) }
-    '
-}
-
 check-repo() {
-    # /etc/pkg/FreeBSD.conf ships FreeBSD-base disabled; a converted system
-    # needs it enabled in the overlay, as the conversion leaves it.
-    local _state=$(repo-state)
+    # /etc/pkg/FreeBSD.conf ships FreeBSD-base disabled, so a converted
+    # system needs "enabled: yes" in the overlay; url and keys come from the
+    # stock file unless they were pinned to something else on purpose.
     local _file=${_target}${BSDKIT_PKGBASE_REPO_FILE}
+    local -a _merged _stock
 
-    [ "${_state}" != "enabled" ] || return 0
+    _merged=( ${(f)"$(${_tpkg[@]} -vv 2> /dev/null | pkgbase-repo-fields)"} ) || _merged=()
+    _stock=( ${(f)"$(${_tpkg[@]} -o REPOS_DIR=/etc/pkg/ -vv 2> /dev/null | pkgbase-repo-fields)"} ) || _stock=()
 
-    if [ "${_state}" = "missing" ]; then
+    if [ ${#_merged[@]} -ge 3 ] && [ "${_merged[3]}" = "yes" ]; then
+        # Enabled. A block that pins the very url and keys the stock file
+        # gives only stops them from following the system across upgrades.
+        if [ ${#_stock[@]} -lt 2 ] || [ "${_merged[1]}" != "${_stock[1]}" ] \
+            || [ "${_merged[2]}" != "${_stock[2]}" ]; then
+            return 0
+        fi
+
+        [ -f ${_file} ] || return 0
+
+        local _reduced=${_report_dir}/repo.conf.reduced
+        cp ${_file} ${_reduced}
+        set-pkgbase-repo-url ${_reduced} "" ""
+
+        if cmp -s ${_file} ${_reduced}; then
+            rm -f ${_reduced}
+            return 0
+        fi
+
+        rm -f ${_reduced}
+
+        if [ -n "${_jail_jid}" ]; then
+            message "${REPO_NAME} in ${BSDKIT_PKGBASE_REPO_FILE} repeats /etc/pkg/FreeBSD.conf; stop jail ${_jail_jid} and run -C again to reduce it"
+            return 0
+        fi
+
+        cp -p ${_file} ${_report_dir}/repo.conf
+        set-pkgbase-repo-url ${_file} "" ""
+        message "Reduced ${REPO_NAME} in ${BSDKIT_PKGBASE_REPO_FILE} to \"enabled: yes\": url and keys come from /etc/pkg/FreeBSD.conf"
+        return 0
+    fi
+
+    local _state="disabled"
+
+    if [ ${#_merged[@]} -lt 3 ]; then
+        _state="missing"
         warning "${REPO_NAME} is not configured in ${BSDKIT_PKGBASE_REPO_FILE} or /etc/pkg"
     else
         warning "${REPO_NAME} is disabled: base packages cannot be updated"
@@ -1008,7 +1032,7 @@ check-repo() {
     # directory for a symlink between the check and the write.
     if [ -n "${_jail_jid}" ]; then
         _failures+=("${REPO_NAME} is ${_state}")
-        warning "Jail ${_jail_jid} is running: stop it and run -C again to point ${REPO_NAME} at ${REPO_URL}"
+        warning "Jail ${_jail_jid} is running: stop it and run -C again to enable ${REPO_NAME}"
         return 0
     fi
 
@@ -1016,10 +1040,13 @@ check-repo() {
         cp -p ${_file} ${_report_dir}/repo.conf
     fi
 
-    message "Pointing ${REPO_NAME} at ${REPO_URL} in ${BSDKIT_PKGBASE_REPO_FILE}"
-    set-pkgbase-repo-url ${_file} ${REPO_URL} ${_major} /usr/share/keys/pkgbase-${_major}
+    point-pkgbase-repo ${_file} ${REPO_URL} ${_major} /usr/share/keys/pkgbase-${_major} ${_tpkg[@]}
 
-    if [ "$(repo-state)" != "enabled" ]; then
+    _merged=( ${(f)"$(${_tpkg[@]} -vv 2> /dev/null | pkgbase-repo-fields)"} ) || _merged=()
+
+    if [ ${#_merged[@]} -ge 3 ] && [ "${_merged[3]}" = "yes" ]; then
+        message "Enabled ${REPO_NAME} in ${BSDKIT_PKGBASE_REPO_FILE} (${_merged[1]})"
+    else
         _failures+=("${REPO_NAME} is still not enabled after rewriting ${BSDKIT_PKGBASE_REPO_FILE}")
     fi
 }
@@ -2033,6 +2060,10 @@ if [ -n "${_target}" ]; then
     _tpkg=(pkg -c ${_target})
 fi
 
+# Without -R or other options: reads the target's own /etc/pkg, to tell
+# whether the stock repository is the one being pointed at.
+_spkg=(${_tpkg[@]})
+
 if is-yes ${_ignore_osversion}; then
     _tpkg+=(-o IGNORE_OSVERSION=yes)
 fi
@@ -2168,7 +2199,7 @@ fi
 
 message "Pointing ${REPO_NAME} at ${REPO_URL}"
 
-set-pkgbase-repo-url ${_repo_file} ${REPO_URL} ${_major} ${_fingerprints}
+point-pkgbase-repo ${_repo_file} ${REPO_URL} ${_major} ${_fingerprints} ${_spkg[@]}
 
 message "Updating the ${REPO_NAME} catalogue"
 
@@ -2575,7 +2606,7 @@ if [ "${_mode}" = "be" ]; then
 
     if is-yes ${_repo_hidden}; then
         message "Pointing ${REPO_NAME} at ${REPO_URL} in ${BSDKIT_PKGBASE_REPO_FILE}, a filesystem shared with the boot environment"
-        set-pkgbase-repo-url ${BSDKIT_PKGBASE_REPO_FILE} ${REPO_URL} ${_major} ${_fingerprints} \
+        point-pkgbase-repo ${BSDKIT_PKGBASE_REPO_FILE} ${REPO_URL} ${_major} ${_fingerprints} ${_spkg[@]} \
             || warning "Could not write ${BSDKIT_PKGBASE_REPO_FILE}; copy it from the boot environment"
     fi
 

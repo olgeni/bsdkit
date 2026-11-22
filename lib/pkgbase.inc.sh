@@ -71,6 +71,13 @@ set-pkgbase-repo-url() {
     # configuration file in place. Other repository blocks are preserved
     # byte-for-byte, and keys inside the FreeBSD-base block other than url
     # and enabled are kept.
+    #
+    # An empty URL means the stock repository: the block is reduced to
+    # "enabled: yes" (plus any key bsdkit does not manage), and url,
+    # fingerprints, mirror_type and signature_type come from
+    # /etc/pkg/FreeBSD.conf. That file belongs to the base system and
+    # follows it across upgrades. Only for files pkg merges with
+    # /etc/pkg: a directory passed with -R needs the full block.
 
     local _file=$1
     local _url=$2
@@ -80,6 +87,17 @@ set-pkgbase-repo-url() {
     # per-major keys. 14.x has no such directory and signs base packages
     # with the ports keys, so callers targeting 14 pass the path here.
     local _fingerprints=${4:-/usr/share/keys/pkgbase-${_major}}
+
+    if [ ! -f "${_file}" ] && [ -z "${_url}" ]; then
+        mkdir -p "${_file:h}"
+
+        cat > "${_file}" << EOF
+FreeBSD-base: {
+    enabled: yes
+}
+EOF
+        return 0
+    fi
 
     if [ ! -f "${_file}" ]; then
         mkdir -p "${_file:h}"
@@ -121,8 +139,17 @@ EOF
                 if (key == "url" || key == "enabled" || key == "fingerprints")
                     continue
 
+                if (url == "" && (key == "mirror_type" || key == "signature_type"))
+                    continue
+
                 seen_key[key] = 1
                 printf "    %s,\n", entry
+            }
+
+            if (url == "") {
+                printf "    enabled: yes\n"
+                printf "}\n"
+                return
             }
 
             # The block must be self-contained: when pkg is pointed at a
@@ -194,6 +221,54 @@ EOF
         }
     ' "${_file}" > ${_tmpfile} || { rm -f ${_tmpfile}; return 1 }
 
-    cat ${_tmpfile} > "${_file}"
+    if ! cmp -s ${_tmpfile} "${_file}"; then
+        cat ${_tmpfile} > "${_file}"
+    fi
+
     rm -f ${_tmpfile}
+}
+
+pkgbase-repo-fields() {
+    # Read "pkg -vv" on stdin and print the FreeBSD-base url, fingerprints
+    # and enabled ("yes" or "no"), one per line. Nothing when pkg does not
+    # list the repository, which it does when no file gives it a url.
+    awk '
+        /^Repositories:/ { inrepos = 1; next }
+        inrepos && $1 == "FreeBSD-base:" { inblock = 1; next }
+        inblock && $1 == "}" { exit }
+        inblock && ($1 == "url" || $1 == "fingerprints" || $1 == "enabled") {
+            value = $0
+            sub(/^[^:]*:[ \t]*/, "", value)
+            sub(/,[ \t]*$/, "", value)
+            gsub(/"/, "", value)
+            field[$1] = value
+        }
+        END {
+            if ("url" in field)
+                printf "%s\n%s\n%s\n", field["url"], field["fingerprints"], field["enabled"]
+        }
+    '
+}
+
+point-pkgbase-repo() {
+    # Point FreeBSD-base at url in file, the overlay pkg merges with
+    # /etc/pkg/FreeBSD.conf: reduced to "enabled: yes" when url and
+    # fingerprints are what the stock file gives, pinned otherwise.
+    # The rest of the arguments are the pkg command for the target,
+    # such as "pkg -c /jail".
+
+    local _file=$1
+    local _url=$2
+    local _major=$3
+    local _fingerprints=$4
+    shift 4
+
+    local -a _stock
+    _stock=( ${(f)"$("$@" -o REPOS_DIR=/etc/pkg/ -vv 2> /dev/null | pkgbase-repo-fields)"} ) || _stock=()
+
+    if [ ${#_stock[@]} -ge 2 ] && [ "${_stock[1]}" = "${_url}" ] && [ "${_stock[2]}" = "${_fingerprints}" ]; then
+        set-pkgbase-repo-url "${_file}" "" ${_major}
+    else
+        set-pkgbase-repo-url "${_file}" "${_url}" ${_major} "${_fingerprints}"
+    fi
 }
