@@ -1809,7 +1809,8 @@ message "Checking installed files against the packages"
 ${_tpkg[@]} check -s -q -x '^FreeBSD-' > ${_report_dir}/check.txt 2>&1 || true
 
 # Configuration files are expected to differ (they keep local changes), as
-# are files on the /var filesystems the running system keeps using. Any
+# are files on the /var filesystems the running system keeps using, and
+# linker.hints, which kldxref rebuilt above for the modules on disk. Any
 # other mismatch means a file was not written. pkg's own warnings are not
 # about files: the host's pkg working on a root of another major version
 # warns that it is built for a different one.
@@ -1819,7 +1820,7 @@ awk '
     }
     {
         path = $NF
-        if (path ~ "^/(etc|root|var)/" || path ~ "^/\\.(cshrc|profile)$" || path ~ "^/boot/(loader\\.conf|device\\.hints)$")
+        if (path ~ "^/(etc|root|var)/" || path ~ "^/\\.(cshrc|profile)$" || path ~ "^/boot/(loader\\.conf|device\\.hints)$" || path ~ "/linker\\.hints$")
             next
         print
     }
