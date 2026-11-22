@@ -67,6 +67,8 @@ export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/bin:/usr/local/sbin
 : ${ASSUME_YES:="no"}
 : ${KEEP_FAILED:="no"}
 : ${KEEP_ORPHANS:="no"}
+: ${CHECK_ONLY:="no"}
+: ${PURGE_ORPHANS:="no"}
 : ${VERBOSE:="no"}
 : ${COMPONENTS:=""}
 : ${EXCLUDE_COMPONENTS:=""}
@@ -132,12 +134,15 @@ usage() {
     cat >&2 << EOF
 usage: ${SCRIPT_NAME} [-eEfFhknOty] [-b name] [-c components] [-d destdir]
        [-r url] [-v] [-x components]
+       ${SCRIPT_NAME} -C [-Pvy] [-d destdir]
 
 Convert a base system installed from distribution sets to pkgbase
 (FreeBSD 15.0 or later).
 
   -b name   Boot environment name (default: pkgbase-<date>)
   -c list   Install exactly these components (comma separated)
+  -C        Check a system already converted: verify the packaged files
+            and list the files in base directories no package owns
   -d dir    Convert the system under dir (a jail root, a mounted disk)
   -e        Require a boot environment (the default for the running system)
   -E        Convert the running system in place, without a boot environment
@@ -149,6 +154,9 @@ Convert a base system installed from distribution sets to pkgbase
   -n        Dry run: run every check and show the plan, change nothing
   -O        Leave the files no package owns in place (by default they are
             moved into the report directory)
+  -P        With -C, move the files no package owns into the report
+            directory, asking for each one; with -y, move every one that
+            does not look in use without asking
   -r url    Repository URL (default: derived from freebsd-version)
   -t        Activate the boot environment for the next boot only
   -v        Verbose: list the packages and the files reported
@@ -168,53 +176,73 @@ EOF
     exit ${1:-64}
 }
 
+_conversion_opts=""
+
 OPTIND=1
-while getopts "b:c:d:eEfFhknOr:tvx:y" OPT; do
+while getopts "b:c:Cd:eEfFhknOPr:tvx:y" OPT; do
     case ${OPT} in
         b)
             BOOTENV_NAME=${OPTARG}
+            _conversion_opts+=" -b"
             ;;
         c)
             COMPONENTS=${OPTARG}
+            _conversion_opts+=" -c"
+            ;;
+        C)
+            CHECK_ONLY="yes"
             ;;
         d)
             DESTDIR=${OPTARG%/}
             ;;
         e)
             BOOTENV_ENABLE="yes"
+            _conversion_opts+=" -e"
             ;;
         E)
             BOOTENV_ENABLE="no"
+            _conversion_opts+=" -E"
             ;;
         f)
             FORCE="yes"
+            _conversion_opts+=" -f"
             ;;
         F)
             FETCH_ONLY="yes"
+            _conversion_opts+=" -F"
             ;;
         h)
             usage 0
             ;;
         k)
             KEEP_FAILED="yes"
+            _conversion_opts+=" -k"
             ;;
         n)
             DRY_RUN="yes"
+            _conversion_opts+=" -n"
             ;;
         O)
             KEEP_ORPHANS="yes"
+            _conversion_opts+=" -O"
+            ;;
+        P)
+            PURGE_ORPHANS="yes"
             ;;
         r)
             REPO_URL=${OPTARG}
+            _conversion_opts+=" -r"
             ;;
         t)
             BOOTENV_TEMPORARY="yes"
+            _conversion_opts+=" -t"
             ;;
         v)
             VERBOSE="yes"
             ;;
         x)
             EXCLUDE_COMPONENTS=${OPTARG}
+            _conversion_opts+=" -x"
             ;;
         y)
             ASSUME_YES="yes"
@@ -229,6 +257,14 @@ shift $((OPTIND - 1))
 
 if [ $# -ne 0 ]; then
     usage
+fi
+
+if is-yes ${CHECK_ONLY} && [ -n "${_conversion_opts}" ]; then
+    error "-C does not take${_conversion_opts}"
+fi
+
+if is-yes ${PURGE_ORPHANS} && ! is-yes ${CHECK_ONLY}; then
+    error "-P needs -C"
 fi
 
 for _component in $(split-list "${COMPONENTS}") $(split-list "${EXCLUDE_COMPONENTS}"); do
@@ -544,6 +580,289 @@ kernel-ident() {
     echo ${_ident}
 }
 
+# ---------------------------------------------------------------------------
+# Verification, shared by the conversion and -C. They work on ${_target}
+# through ${_tpkg} and write into ${_report_dir}.
+
+list-lines() {
+    # Print a report file through message or warning: the first 20 lines,
+    # or every line with -v.
+    local _print=$1
+    local _file=$2
+    local _line
+    local _count=$(grep -c . ${_file} || true)
+
+    if is-yes ${VERBOSE}; then
+        cat ${_file}
+    else
+        head -n 20 ${_file}
+    fi | while read -r _line; do
+        ${_print} "    ${_line}"
+    done
+
+    if ! is-yes ${VERBOSE} && [ ${_count} -gt 20 ]; then
+        ${_print} "    ... and $((_count - 20)) more (-v lists them all)"
+    fi
+}
+
+check-missing() {
+    # Every file in files.txt must be on disk.
+    local _file
+
+    while read -r _file; do
+        if [ ! -e "${_target}${_file}" ] && [ ! -L "${_target}${_file}" ]; then
+            echo ${_file}
+        fi
+    done < ${_report_dir}/files.txt > ${_report_dir}/missing.txt
+
+    local _count=$(wc -l < ${_report_dir}/missing.txt | tr -d ' ')
+
+    if [ ${_count} -gt 0 ]; then
+        _failures+=("${_count} packaged files are missing (see missing.txt)")
+    fi
+}
+
+check-contents() {
+    message "Checking installed files against the packages"
+
+    ${_tpkg[@]} check -s -q -x '^FreeBSD-' > ${_report_dir}/check.txt 2>&1 || true
+
+    # Configuration files are expected to differ (they keep local changes),
+    # as are files on the /var filesystems the running system keeps using,
+    # and linker.hints, which kldxref rebuilds for the modules on disk. Any
+    # other mismatch means a file was not written, or was changed since.
+    # pkg's own warnings are not about files: the host's pkg working on a
+    # root of another major version warns that it is built for a different
+    # one.
+    awk '
+        /^pkg: Warning: / {
+            next
+        }
+        {
+            path = $NF
+            if (path ~ "^/(etc|root|var)/" || path ~ "^/\\.(cshrc|profile)$" || path ~ "^/boot/(loader\\.conf|device\\.hints)$" || path ~ "/linker\\.hints$")
+                next
+            print
+        }
+    ' ${_report_dir}/check.txt > ${_report_dir}/check-fatal.txt || true
+
+    local _mismatch_count=$(grep -v '^pkg: Warning: ' ${_report_dir}/check.txt | grep -c . || true)
+    local _fatal_count=$(grep -c . ${_report_dir}/check-fatal.txt || true)
+
+    if [ ${_mismatch_count} -gt ${_fatal_count} ]; then
+        message "$((_mismatch_count - _fatal_count)) configuration files differ from the packages, as expected (see check.txt)"
+    fi
+
+    if [ ${_fatal_count} -gt 0 ]; then
+        _failures+=("${_fatal_count} files do not match their packages (see check-fatal.txt)")
+        list-lines warning ${_report_dir}/check-fatal.txt
+    fi
+}
+
+list-orphans() {
+    # Files in base directories that no package owns: left over from older
+    # releases, or put there by hand.
+    ${_tpkg[@]} query -a '%Fp' | sort -u > ${_report_dir}/owned.txt
+
+    local _dir
+
+    for _dir in ${ORPHAN_DIRS[@]}; do
+        # Without a packaged kernel nothing there is owned, and nothing
+        # there is stale either.
+        if [ "${_dir}" = "/boot/kernel" ] && [ -z "${_kernel_package}" ]; then
+            continue
+        fi
+
+        if [ -d ${_target}${_dir} ]; then
+            find ${_target}${_dir} \( -type f -o -type l \) | sed -e "s|^${_target}||"
+        fi
+    done | sort -u | comm -23 - ${_report_dir}/owned.txt > ${_report_dir}/orphans.txt
+
+    local _count=$(wc -l < ${_report_dir}/orphans.txt | tr -d ' ')
+
+    if [ ${_count} -gt 0 ]; then
+        message "${_count} files in base directories belong to no package (see orphans.txt)"
+    fi
+}
+
+# What orphan-keep-reason judges by, filled in by load-orphan-context.
+_orphan_needed=()
+_orphan_config=""
+_orphan_unpackaged=()    # directories of components installed without packages
+_orphans_moved=0
+_orphans_kept=0
+_orphans_modules="no"    # a kernel module was moved: linker.hints is stale
+
+load-orphan-context() {
+    local _file
+
+    _orphan_needed=( ${(f)"$(${_tpkg[@]} query -a '%B' 2> /dev/null | sort -u)"} ) || _orphan_needed=()
+    _orphan_config=""
+
+    for _file in ${_target}/boot/loader.conf ${_target}/boot/loader.conf.local \
+                 ${_target}/boot/loader.conf.d/*(N) ${_target}/etc/rc.conf \
+                 ${_target}/etc/rc.conf.local ${_target}/etc/rc.conf.d/*(N); do
+        if [ -f ${_file} ] && [ ! -L ${_file} ]; then
+            _orphan_config+="$(< ${_file})"$'\n'
+        fi
+    done
+
+    # lib32 or the tests installed from the sets and never converted: every
+    # file there is an orphan, and none of them is stale.
+    _orphan_unpackaged=()
+
+    if [ -e ${_target}/usr/lib32/libc.so.7 ] && ! ${_tpkg[@]} which -q /usr/lib32/libc.so.7 > /dev/null 2>&1; then
+        _orphan_unpackaged+=(/usr/lib32)
+    fi
+
+    if [ -e ${_target}/usr/tests/Kyuafile ] && ! ${_tpkg[@]} which -q /usr/tests/Kyuafile > /dev/null 2>&1; then
+        _orphan_unpackaged+=(/usr/tests)
+    fi
+
+    _orphans_moved=0
+    _orphans_kept=0
+    _orphans_modules="no"
+}
+
+orphan-keep-reason() {
+    # Print why an orphan must stay in place and return 0, or return 1 if
+    # nothing suggests it is still in use:
+    #
+    # - lib32 or the tests installed without packages;
+    # - shared libraries that installed packages still link against (an
+    #   old libcrypto.so.30 under a port built on 14);
+    # - files that are neither ELF objects nor archives, outside
+    #   /usr/tests: a script in /usr/sbin is as likely a local addition as
+    #   a leftover;
+    # - kernel modules that are loaded, named in loader.conf or rc.conf,
+    #   or firmware, which drivers load by name on demand;
+    # - symlinks that still resolve (/usr/bin/python).
+    #
+    # Symlinks resolve inside the target, one level: base.txz's links point
+    # at a file, not at another link.
+    local _file=$1
+    local _name=${_file:t}
+    local _dir
+    local _link
+    local _magic
+
+    for _dir in ${_orphan_unpackaged[@]}; do
+        if [[ ${_file} == ${_dir}/* ]]; then
+            echo "${_dir} is installed but not from packages"
+            return 0
+        fi
+    done
+
+    if [ -L ${_target}${_file} ]; then
+        _link=$(readlink ${_target}${_file}) || return 1
+
+        if [[ ${_link} == /* ]]; then
+            _link=${_target}${_link}
+        else
+            _link=${_target}${_file:h}/${_link}
+        fi
+
+        if [ -e ${_link} ] || [ -L ${_link} ]; then
+            echo "symlink to an existing file"
+            return 0
+        fi
+
+        return 1
+    fi
+
+    if [[ ${_file} == /boot/kernel/* ]]; then
+        # Without a packaged kernel (-x kernel, a custom one) nothing in
+        # /boot/kernel is owned, the kernel itself included.
+        if [ -z "${_kernel_package}" ]; then
+            echo "the kernel is not converted"
+            return 0
+        fi
+
+        _name=${_name%.ko}
+
+        if [[ ${_name} == *ucode* || ${_name} == *pnvm* || ${_name} == *fw* || ${_name} == *firmware* ]]; then
+            echo "firmware, loaded by its driver on demand"
+            return 0
+        fi
+
+        if print -r -- "${_orphan_config}" | grep -Eq "(^|[^A-Za-z0-9_])${_name}(_load|_name|\.ko)?([^A-Za-z0-9_]|\$)"; then
+            echo "named in loader.conf or rc.conf"
+            return 0
+        fi
+
+        if [ "${_mode}" != "destdir" ] && kldstat -q -n ${_name}.ko 2> /dev/null; then
+            echo "loaded"
+            return 0
+        fi
+    elif [[ ${_name} == *.so.<-> || ${_name} == *.so.<->.* ]] && (( ${_orphan_needed[(Ie)${_name}]} )); then
+        echo "needed by installed packages (pkg shlib -R ${_name})"
+        return 0
+    fi
+
+    _magic=$(head -c 7 ${_target}${_file} 2> /dev/null | tr -d '\0') || _magic=""
+
+    # /usr/tests holds nothing but the test suite, scripts included.
+    if [[ ${_file} != /usr/tests/* && ${_magic} != $'\x7f'ELF* && ${_magic} != '!<arch>' ]]; then
+        echo "not a binary, possibly a local addition"
+        return 0
+    fi
+
+    return 1
+}
+
+retire-orphan() {
+    # Move an orphan into the report directory, where it can be put back
+    # from.
+    mkdir -p ${_report_dir}/orphans${1:h}
+    # The loaders are schg; securelevel was checked to be 0 or less.
+    chflags -h 0 ${_target}$1 || return 1
+    mv ${_target}$1 ${_report_dir}/orphans$1 || return 1
+    echo $1 >> ${_report_dir}/orphans-moved.txt
+    _orphans_moved=$((_orphans_moved + 1))
+
+    if [[ $1 == /boot/kernel/* ]]; then
+        _orphans_modules="yes"
+    fi
+}
+
+keep-orphan() {
+    echo "$1: $2" >> ${_report_dir}/orphans-kept.txt
+    _orphans_kept=$((_orphans_kept + 1))
+}
+
+ordered-orphans() {
+    # Files first, then symlinks: a link to a file moved away dangles, and
+    # goes with it.
+    local _file
+    local -a _links
+    _links=()
+
+    while read -r _file; do
+        if [ -L ${_target}${_file} ]; then
+            _links+=(${_file})
+        elif [ -f ${_target}${_file} ]; then
+            echo ${_file}
+        fi
+    done < ${_report_dir}/orphans.txt
+
+    print -l -- ${_links[@]}
+}
+
+finish-orphans() {
+    if is-yes ${_orphans_modules}; then
+        kldxref ${_target}/boot/kernel || rm -f ${_target}/boot/kernel/linker.hints
+    fi
+
+    if [ ${_orphans_moved} -gt 0 ]; then
+        message "Moved ${_orphans_moved} of them to ${_report_dir#${_target}}/orphans (see orphans-moved.txt)"
+    fi
+
+    if [ ${_orphans_kept} -gt 0 ]; then
+        message "Left ${_orphans_kept} of them in place (see orphans-kept.txt):"
+        list-lines message ${_report_dir}/orphans-kept.txt
+    fi
+}
+
 # ===========================================================================
 # Mode.
 
@@ -596,6 +915,153 @@ if [ -n "${DESTDIR}" ]; then
                 ;;
         esac
     done
+fi
+
+# ===========================================================================
+# Check (-C): verify a system that is already converted and list the files
+# no package owns; with -P, move them out of the way.
+
+purge-orphans() {
+    # One question per file, or with -y every file nothing suggests is
+    # still in use.
+    local _file
+    local _reason
+    local _answer
+    local _all=${ASSUME_YES}
+    local -a _list
+    _list=( ${(f)"$(ordered-orphans)"} )
+
+    if ! is-yes ${_all}; then
+        if ! { print "y: move it, n: keep it, a: move it and every remaining file not in use, q: stop" > /dev/tty } 2> /dev/null; then
+            error "No terminal to ask on; pass -y to move them all at once."
+        fi
+    fi
+
+    for _file in ${_list[@]}; do
+        _reason=$(orphan-keep-reason ${_file}) || _reason=""
+
+        if ! is-yes ${_all}; then
+            if [ -n "${_reason}" ]; then
+                print "    in use: ${_reason}" > /dev/tty
+            fi
+
+            print -n "Move ${_file}? [y/N/a/q] " > /dev/tty
+            read -r _answer < /dev/tty || _answer="q"
+
+            case ${_answer} in
+                [Yy]|[Yy][Ee][Ss])
+                    retire-orphan ${_file} || return 1
+                    continue
+                    ;;
+                [Aa])
+                    _all="yes"
+                    ;;
+                [Qq])
+                    break
+                    ;;
+                *)
+                    keep-orphan ${_file} "kept on request"
+                    continue
+                    ;;
+            esac
+        fi
+
+        if [ -n "${_reason}" ]; then
+            keep-orphan ${_file} "${_reason}"
+        else
+            retire-orphan ${_file} || return 1
+        fi
+    done
+
+    finish-orphans
+}
+
+if is-yes ${CHECK_ONLY}; then
+    # Nothing to undo on the way out but the devfs mount.
+    _done="yes"
+    _target=${DESTDIR}
+
+    if [ -n "${_target}" ]; then
+        _mode="destdir"
+    else
+        _mode="live"
+    fi
+
+    case $(get-install-type ${_target}) in
+        pkgbase)
+            ;;
+        mixed)
+            warning "${_target:-/} is partially converted: the files not converted yet show up as belonging to no package"
+            ;;
+        *)
+            error "${_target:-/} is not managed by pkgbase; convert it first"
+            ;;
+    esac
+
+    # pkg -c needs a populated /dev in the root it works on.
+    if [ -n "${_target}" ] && ! is-mounted ${_target}/dev; then
+        mount -t devfs devfs ${_target}/dev
+        _mounts+=(${_target}/dev)
+    fi
+
+    _tpkg=(pkg)
+
+    if [ -n "${_target}" ]; then
+        _tpkg=(pkg -c ${_target} -o IGNORE_OSVERSION=yes)
+    fi
+
+    _report_dir=${_target}${REPORT_ROOT}/${_stamp}-check
+    mkdir -p ${_report_dir}
+
+    _kernel_package=$(${_tpkg[@]} which -q /boot/kernel/kernel 2> /dev/null) || _kernel_package=""
+
+    ${_tpkg[@]} query -g '%Fp' 'FreeBSD-*' | sort -u > ${_report_dir}/files.txt
+
+    message "Checking ${_target:-/}: $(${_tpkg[@]} query -g '%n' 'FreeBSD-*' | grep -c . || true) packages, $(wc -l < ${_report_dir}/files.txt | tr -d ' ') files"
+
+    _failures=()
+
+    check-missing
+
+    if [ -s ${_report_dir}/missing.txt ]; then
+        warning "Packaged files that are missing:"
+        list-lines warning ${_report_dir}/missing.txt
+    fi
+
+    check-contents
+    list-orphans
+    load-orphan-context
+
+    if [ -s ${_report_dir}/orphans.txt ]; then
+        if is-yes ${PURGE_ORPHANS}; then
+            # The loaders are schg, and cannot be moved above securelevel 0.
+            if [ "$(sysctl -n kern.securelevel)" -gt 0 ]; then
+                error "kern.securelevel is $(sysctl -n kern.securelevel): system immutable files cannot be moved"
+            fi
+
+            purge-orphans
+        else
+            for _file in ${(f)"$(ordered-orphans)"}; do
+                if _reason=$(orphan-keep-reason ${_file}); then
+                    echo "${_file} (in use: ${_reason})"
+                else
+                    echo ${_file}
+                fi
+            done > ${_report_dir}/orphans-status.txt
+
+            list-lines message ${_report_dir}/orphans-status.txt
+            message "-P moves them into the report directory, asking for each one; -P -y moves every one not in use."
+        fi
+    fi
+
+    for _failure in ${_failures[@]}; do
+        warning "Verification failed: ${_failure}"
+    done
+
+    message "Report: ${_report_dir}"
+
+    [ ${#_failures[@]} -eq 0 ] || exit 1
+    exit 0
 fi
 
 # Files with the schg flag cannot be replaced above securelevel 0, and pkg
@@ -1778,17 +2244,7 @@ for _file in ${_owned_checks[@]}; do
     fi
 done
 
-while read _file; do
-    if [ ! -e "${_target}${_file}" ] && [ ! -L "${_target}${_file}" ]; then
-        echo ${_file}
-    fi
-done < ${_report_dir}/files.txt > ${_report_dir}/missing.txt
-
-_missing_count=$(wc -l < ${_report_dir}/missing.txt | tr -d ' ')
-
-if [ ${_missing_count} -gt 0 ]; then
-    _failures+=("${_missing_count} packaged files are missing (see missing.txt)")
-fi
+check-missing
 
 awk -F: '!/^#/ && NF { print $1 }' ${_target}/etc/master.passwd | sort > ${_report_dir}/users.after
 awk -F: '!/^#/ && NF { print $1 }' ${_target}/etc/group | sort > ${_report_dir}/groups.after
@@ -1804,42 +2260,7 @@ if [ -n "${_lost_groups}" ]; then
     _failures+=("groups lost: ${_lost_groups}")
 fi
 
-message "Checking installed files against the packages"
-
-${_tpkg[@]} check -s -q -x '^FreeBSD-' > ${_report_dir}/check.txt 2>&1 || true
-
-# Configuration files are expected to differ (they keep local changes), as
-# are files on the /var filesystems the running system keeps using, and
-# linker.hints, which kldxref rebuilt above for the modules on disk. Any
-# other mismatch means a file was not written. pkg's own warnings are not
-# about files: the host's pkg working on a root of another major version
-# warns that it is built for a different one.
-awk '
-    /^pkg: Warning: / {
-        next
-    }
-    {
-        path = $NF
-        if (path ~ "^/(etc|root|var)/" || path ~ "^/\\.(cshrc|profile)$" || path ~ "^/boot/(loader\\.conf|device\\.hints)$" || path ~ "/linker\\.hints$")
-            next
-        print
-    }
-' ${_report_dir}/check.txt > ${_report_dir}/check-fatal.txt || true
-
-_mismatch_count=$(grep -v '^pkg: Warning: ' ${_report_dir}/check.txt | grep -c . || true)
-_fatal_count=$(grep -c . ${_report_dir}/check-fatal.txt || true)
-
-if [ ${_mismatch_count} -gt ${_fatal_count} ]; then
-    message "$((_mismatch_count - _fatal_count)) configuration files differ from the packages, as expected (see check.txt)"
-fi
-
-if [ ${_fatal_count} -gt 0 ]; then
-    _failures+=("${_fatal_count} files do not match their packages (see check-fatal.txt)")
-
-    head -n 20 ${_report_dir}/check-fatal.txt | while read _line; do
-        warning "    ${_line}"
-    done
-fi
+check-contents
 
 # The converted system must still run. Only where its binaries can be
 # trusted: a boot environment is a clone of this host; a jail's are not run
@@ -1863,50 +2284,16 @@ if [ -s ${_report_dir}/pkgnew.txt ]; then
     done < ${_report_dir}/pkgnew.txt
 fi
 
-report-orphans() {
-    # Files in base directories that no package owns: left over from older
-    # releases, or put there by hand. Information only.
-    ${_tpkg[@]} query -a '%Fp' | sort -u > ${_report_dir}/owned.txt
-
-    local _dir
-
-    for _dir in ${ORPHAN_DIRS[@]}; do
-        # Without a packaged kernel nothing there is owned, and nothing
-        # there is stale either.
-        if [ "${_dir}" = "/boot/kernel" ] && [ -z "${_kernel_package}" ]; then
-            continue
-        fi
-
-        if [ -d ${_target}${_dir} ]; then
-            find ${_target}${_dir} \( -type f -o -type l \) | sed -e "s|^${_target}||"
-        fi
-    done | sort -u | comm -23 - ${_report_dir}/owned.txt > ${_report_dir}/orphans.txt
-
-    local _count=$(wc -l < ${_report_dir}/orphans.txt | tr -d ' ')
-
-    if [ ${_count} -gt 0 ]; then
-        message "${_count} files in base directories belong to no package (see orphans.txt)"
-    fi
-}
-
-report-orphans || warning "Could not list the files no package owns"
+list-orphans || warning "Could not list the files no package owns"
 
 move-orphans() {
     # Files no package owns are what base.txz ships in components that
     # were not selected, and on a system upgraded over the years whatever
     # delete-old-files and delete-old-libs never removed. Nothing will
     # update them again, so they go into the report directory, where they
-    # can be put back from. Kept in place, and listed with the reason in
-    # orphans-kept.txt:
-    #
-    # - shared libraries that installed packages still link against (an
-    #   old libcrypto.so.30 under a port built on 14);
-    # - files that are neither ELF objects nor archives, outside
-    #   /usr/tests: a script in /usr/sbin is as likely a local addition as
-    #   a leftover;
-    # - kernel modules that are loaded, named in loader.conf or rc.conf,
-    #   or firmware, which drivers load by name on demand;
-    # - symlinks that still resolve (/usr/bin/python).
+    # can be put back from. The ones that may still be in use are kept in
+    # place and listed with the reason in orphans-kept.txt (see
+    # orphan-keep-reason).
     if is-yes ${KEEP_ORPHANS}; then
         return 0
     fi
@@ -1923,131 +2310,19 @@ move-orphans() {
     fi
 
     local _file
-    local _link
-    local _name
-    local _magic
-    local _moved=0
-    local _kept=0
-    local _modules_moved="no"
-    local _config=""
-    local -a _links _needed
-    _links=()
+    local _reason
 
-    _needed=( ${(f)"$(${_tpkg[@]} query -a '%B' 2> /dev/null | sort -u)"} ) || _needed=()
+    load-orphan-context
 
-    for _file in ${_target}/boot/loader.conf ${_target}/boot/loader.conf.local \
-                 ${_target}/boot/loader.conf.d/*(N) ${_target}/etc/rc.conf \
-                 ${_target}/etc/rc.conf.local ${_target}/etc/rc.conf.d/*(N); do
-        if [ -f ${_file} ] && [ ! -L ${_file} ]; then
-            _config+="$(< ${_file})"$'\n'
-        fi
-    done
-
-    retire-orphan() {
-        mkdir -p ${_report_dir}/orphans${1:h}
-        # The loaders are schg; securelevel was checked to be 0 or less.
-        chflags -h 0 ${_target}$1 || return 1
-        mv ${_target}$1 ${_report_dir}/orphans$1 || return 1
-        echo $1 >> ${_report_dir}/orphans-moved.txt
-        _moved=$((_moved + 1))
-    }
-
-    keep-orphan() {
-        echo "$1: $2" >> ${_report_dir}/orphans-kept.txt
-        _kept=$((_kept + 1))
-    }
-
-    while read _file; do
-        if [ -L ${_target}${_file} ]; then
-            _links+=(${_file})
-            continue
-        fi
-
-        if [ ! -f ${_target}${_file} ]; then
-            continue
-        fi
-
-        _name=${_file:t}
-
-        if [[ ${_file} == /boot/kernel/* ]]; then
-            # Without a packaged kernel (-x kernel, a custom one) nothing
-            # in /boot/kernel is owned, the kernel itself included.
-            if [ -z "${_kernel_package}" ]; then
-                keep-orphan ${_file} "the kernel is not converted"
-                continue
-            fi
-
-            _name=${_name%.ko}
-
-            if [[ ${_name} == *ucode* || ${_name} == *pnvm* || ${_name} == *fw* || ${_name} == *firmware* ]]; then
-                keep-orphan ${_file} "firmware, loaded by its driver on demand"
-                continue
-            fi
-
-            if print -r -- "${_config}" | grep -Eq "(^|[^A-Za-z0-9_])${_name}(_load|_name|\.ko)?([^A-Za-z0-9_]|\$)"; then
-                keep-orphan ${_file} "named in loader.conf or rc.conf"
-                continue
-            fi
-
-            if [ "${_mode}" != "destdir" ] && kldstat -q -n ${_name}.ko 2> /dev/null; then
-                keep-orphan ${_file} "loaded"
-                continue
-            fi
-        elif [[ ${_name} == *.so.<-> || ${_name} == *.so.<->.* ]] && (( ${_needed[(Ie)${_name}]} )); then
-            keep-orphan ${_file} "needed by installed packages (pkg shlib -R ${_name})"
-            continue
-        fi
-
-        _magic=$(head -c 7 ${_target}${_file} 2> /dev/null | tr -d '\0') || _magic=""
-
-        # /usr/tests holds nothing but the test suite, scripts included.
-        if [[ ${_file} != /usr/tests/* && ${_magic} != $'\x7f'ELF* && ${_magic} != '!<arch>' ]]; then
-            keep-orphan ${_file} "not a binary, possibly a local addition"
-            continue
-        fi
-
-        [[ ${_file} == /boot/kernel/* ]] && _modules_moved="yes"
-        retire-orphan ${_file} || return 1
-    done < ${_report_dir}/orphans.txt
-
-    # Resolved inside the target, one level: base.txz's links point at a
-    # file, not at another link.
-    for _file in ${_links[@]}; do
-        _link=$(readlink ${_target}${_file}) || continue
-
-        if [[ ${_link} == /* ]]; then
-            _link=${_target}${_link}
+    for _file in ${(f)"$(ordered-orphans)"}; do
+        if _reason=$(orphan-keep-reason ${_file}); then
+            keep-orphan ${_file} "${_reason}"
         else
-            _link=${_target}${_file:h}/${_link}
-        fi
-
-        if [ ! -e ${_link} ] && [ ! -L ${_link} ]; then
             retire-orphan ${_file} || return 1
-        else
-            keep-orphan ${_file} "symlink to an existing file"
         fi
     done
 
-    if is-yes ${_modules_moved}; then
-        kldxref ${_target}/boot/kernel || rm -f ${_target}/boot/kernel/linker.hints
-    fi
-
-    if [ ${_moved} -gt 0 ]; then
-        message "Moved ${_moved} of them to ${_report_dir#${_target}}/orphans (see orphans-moved.txt)"
-    fi
-
-    if [ ${_kept} -gt 0 ]; then
-        message "Left ${_kept} of them in place (see orphans-kept.txt):"
-
-        if is-yes ${VERBOSE}; then
-            cat ${_report_dir}/orphans-kept.txt
-        else
-            head -n 20 ${_report_dir}/orphans-kept.txt
-            [ ${_kept} -le 20 ] || echo "    ..."
-        fi | while read _line; do
-            message "    ${_line}"
-        done
-    fi
+    finish-orphans
 }
 
 if [ ${#_failures[@]} -eq 0 ] && [ -s ${_report_dir}/orphans.txt ]; then
