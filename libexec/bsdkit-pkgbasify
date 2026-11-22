@@ -66,6 +66,7 @@ export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/bin:/usr/local/sbin
 : ${FORCE:="no"}
 : ${ASSUME_YES:="no"}
 : ${KEEP_FAILED:="no"}
+: ${KEEP_ORPHANS:="no"}
 : ${VERBOSE:="no"}
 : ${COMPONENTS:=""}
 : ${EXCLUDE_COMPONENTS:=""}
@@ -107,6 +108,7 @@ ORPHAN_DIRS=(
     /usr/lib32
     /usr/libexec
     /usr/sbin
+    /usr/tests
 )
 
 _stamp="$(date +%Y%m%d-%H%M%S)"
@@ -128,10 +130,11 @@ split-list() {
 
 usage() {
     cat >&2 << EOF
-usage: ${SCRIPT_NAME} [-eEfFhknty] [-b name] [-c components] [-d destdir]
+usage: ${SCRIPT_NAME} [-eEfFhknOty] [-b name] [-c components] [-d destdir]
        [-r url] [-v] [-x components]
 
-Convert a base system installed from distribution sets to pkgbase.
+Convert a base system installed from distribution sets to pkgbase
+(FreeBSD 15.0 or later).
 
   -b name   Boot environment name (default: pkgbase-<date>)
   -c list   Install exactly these components (comma separated)
@@ -144,6 +147,8 @@ Convert a base system installed from distribution sets to pkgbase.
   -k        Keep a failed boot environment, or skip the automatic rollback
             of a directory, for inspection
   -n        Dry run: run every check and show the plan, change nothing
+  -O        Leave the files no package owns in place (by default they are
+            moved into the report directory)
   -r url    Repository URL (default: derived from freebsd-version)
   -t        Activate the boot environment for the next boot only
   -v        Verbose: list the packages and the files reported
@@ -164,7 +169,7 @@ EOF
 }
 
 OPTIND=1
-while getopts "b:c:d:eEfFhknr:tvx:y" OPT; do
+while getopts "b:c:d:eEfFhknOr:tvx:y" OPT; do
     case ${OPT} in
         b)
             BOOTENV_NAME=${OPTARG}
@@ -195,6 +200,9 @@ while getopts "b:c:d:eEfFhknr:tvx:y" OPT; do
             ;;
         n)
             DRY_RUN="yes"
+            ;;
+        O)
+            KEEP_ORPHANS="yes"
             ;;
         r)
             REPO_URL=${OPTARG}
@@ -678,8 +686,8 @@ _src=${DESTDIR}
 # Nothing under -d is executed on the host: a jail's root controls those
 # binaries, and running them here as root would be a way out of the jail.
 # The versions are read as data instead.
-_osrelease=$(sed -n -e 's/^USERLAND_VERSION="\(.*\)"$/\1/p' ${_src}/bin/freebsd-version)   # 14.3-RELEASE-p4
-_version=${_osrelease%%-*}                 # 14.3
+_osrelease=$(sed -n -e 's/^USERLAND_VERSION="\(.*\)"$/\1/p' ${_src}/bin/freebsd-version)   # 15.1-RELEASE-p4
+_version=${_osrelease%%-*}                 # 15.1
 _branch=${${_osrelease#*-}%%-*}            # RELEASE
 _major=${_version%%.*}
 _minor=${_version#*.}
@@ -688,8 +696,11 @@ if [[ ${_major} != <-> ]] || [[ ${_minor} != <-> ]]; then
     error "Cannot parse the base system version '${_osrelease}'"
 fi
 
-if [ ${_major} -lt 14 ]; then
-    error "FreeBSD ${_osrelease} is not supported (14.0 or later is required)"
+# 14.x has base packages too, but without sets, signed with the ports keys
+# and laid out differently; it was never meant for production, and its
+# systems are not converted here.
+if [ ${_major} -lt 15 ]; then
+    error "FreeBSD ${_osrelease} is not supported (15.0 or later is required)"
 fi
 
 _kernel_release=""
@@ -768,8 +779,11 @@ fi
 # ---------------------------------------------------------------------------
 # Repository.
 
-_fingerprints=$(get-pkgbase-fingerprints ${_major} ${_src}) \
-    || error "No package signing keys under ${_src}/usr/share/keys"
+_fingerprints=/usr/share/keys/pkgbase-${_major}
+
+if [ ! -d ${_src}${_fingerprints} ]; then
+    error "No base package signing keys in ${_src}${_fingerprints}"
+fi
 
 if [ -z "${REPO_URL}" ]; then
     _abi=$(get-pkgbase-abi ${_version} ${_src})
@@ -974,15 +988,14 @@ if (( ${_selected[(Ie)kernel]} || ${_selected[(Ie)kernel-dbg]} )); then
 fi
 
 # ---------------------------------------------------------------------------
-# Packages. From 15 on the base system is grouped in sets; 14 has only the
-# individual packages, sorted here by name the way the sets would.
+# Packages. The base system is grouped in sets, one per component; the
+# kernel is a package of its own.
 
 _packages=()
 _missing_components=()
 
 component-packages() {
     local _component=$1
-    local _package
 
     case ${_component} in
         kernel)
@@ -997,41 +1010,9 @@ component-packages() {
             ;;
     esac
 
-    if (( ${_remote_packages[(Ie)FreeBSD-set-base]} )); then
-        if (( ${_remote_packages[(Ie)FreeBSD-set-${_component}]} )); then
-            echo FreeBSD-set-${_component}
-        fi
-        return
+    if (( ${_remote_packages[(Ie)FreeBSD-set-${_component}]} )); then
+        echo FreeBSD-set-${_component}
     fi
-
-    for _package in ${_remote_packages[@]}; do
-        case ${_package} in
-            FreeBSD-src|FreeBSD-src-*)
-                [ "${_component}" = "src" ] && echo ${_package}
-                ;;
-            FreeBSD-tests|FreeBSD-tests-*)
-                [ "${_component}" = "tests" ] && echo ${_package}
-                ;;
-            FreeBSD-kernel-man)
-                [ "${_component}" = "base" ] && echo ${_package}
-                ;;
-            FreeBSD-kernel-*)
-                # Kernels are chosen above.
-                ;;
-            *-dbg-lib32)
-                [ "${_component}" = "lib32-dbg" ] && echo ${_package}
-                ;;
-            *-lib32)
-                [ "${_component}" = "lib32" ] && echo ${_package}
-                ;;
-            *-dbg)
-                [ "${_component}" = "base-dbg" ] && echo ${_package}
-                ;;
-            *)
-                [ "${_component}" = "base" ] && echo ${_package}
-                ;;
-        esac
-    done
 
     return 0
 }
@@ -1816,8 +1797,8 @@ ${_tpkg[@]} check -s -q -x '^FreeBSD-' > ${_report_dir}/check.txt 2>&1 || true
 # Configuration files are expected to differ (they keep local changes), as
 # are files on the /var filesystems the running system keeps using. Any
 # other mismatch means a file was not written. pkg's own warnings are not
-# about files: the host's pkg working on a 14.x root warns that it is
-# built for another major version.
+# about files: the host's pkg working on a root of another major version
+# warns that it is built for a different one.
 awk '
     /^pkg: Warning: / {
         next
@@ -1888,6 +1869,83 @@ report-orphans() {
 }
 
 report-orphans || warning "Could not list the files no package owns"
+
+move-orphans() {
+    # Files base.txz ships that pkgbase puts in a component that was not
+    # selected: the 32-bit loader, ldd32, a few hundred files under
+    # /usr/tests. Nothing will ever update them again, so they go into the
+    # report directory, where they can be put back from. Never from
+    # /boot/kernel, where a module that is not packaged may still be the
+    # one a loader.conf names. Symlinks only once they point nowhere: one
+    # that still resolves may be a local addition (/usr/bin/python).
+    if is-yes ${KEEP_ORPHANS}; then
+        return 0
+    fi
+
+    # A component that is installed but left out with -x stays as it is.
+    if (( ! ${_selected[(Ie)lib32]} )) && [ -e ${_target}/usr/lib32/libc.so.7 ]; then
+        message "lib32 is installed but not converted: leaving the files no package owns in place"
+        return 0
+    fi
+
+    if (( ! ${_selected[(Ie)tests]} )) && [ -e ${_target}/usr/tests/Kyuafile ]; then
+        message "tests are installed but not converted: leaving the files no package owns in place"
+        return 0
+    fi
+
+    local _file
+    local _link
+    local _moved=0
+    local -a _links
+    _links=()
+
+    retire-orphan() {
+        mkdir -p ${_report_dir}/orphans${1:h}
+        # The loaders are schg; securelevel was checked to be 0 or less.
+        chflags -h 0 ${_target}$1 || return 1
+        mv ${_target}$1 ${_report_dir}/orphans$1 || return 1
+        echo $1 >> ${_report_dir}/orphans-moved.txt
+        _moved=$((_moved + 1))
+    }
+
+    while read _file; do
+        case ${_file} in
+            /boot/kernel/*|/usr/lib32/*)
+                continue
+                ;;
+        esac
+
+        if [ -L ${_target}${_file} ]; then
+            _links+=(${_file})
+        elif [ -f ${_target}${_file} ]; then
+            retire-orphan ${_file} || return 1
+        fi
+    done < ${_report_dir}/orphans.txt
+
+    # Resolved inside the target, one level: base.txz's links point at a
+    # file, not at another link.
+    for _file in ${_links[@]}; do
+        _link=$(readlink ${_target}${_file}) || continue
+
+        if [[ ${_link} == /* ]]; then
+            _link=${_target}${_link}
+        else
+            _link=${_target}${_file:h}/${_link}
+        fi
+
+        if [ ! -e ${_link} ] && [ ! -L ${_link} ]; then
+            retire-orphan ${_file} || return 1
+        fi
+    done
+
+    if [ ${_moved} -gt 0 ]; then
+        message "Moved ${_moved} of them to ${_report_dir#${_target}}/orphans (see orphans-moved.txt)"
+    fi
+}
+
+if [ ${#_failures[@]} -eq 0 ] && [ -s ${_report_dir}/orphans.txt ]; then
+    move-orphans || warning "Could not move the files no package owns; see orphans.txt"
+fi
 
 if [ ${#_failures[@]} -gt 0 ]; then
     for _failure in ${_failures[@]}; do
