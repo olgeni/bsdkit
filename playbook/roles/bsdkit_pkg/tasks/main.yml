@@ -7,6 +7,37 @@
     group: wheel
     mode: "0755"
 
+# FreeBSD-base is enabled only where the base system comes from packages
+# (pkgbase, or a conversion still in progress). Its other keys are kept:
+# bsdkit-pkgbasify and bsdkit-upgrade-os-pkg pin url and fingerprints in
+# this file, and pkg merges the block with the one in /etc/pkg/FreeBSD.conf
+# for any key left out.
+- name: Check whether the base system comes from packages
+  command:
+    cmd: pkg which -q /bin/sh
+  register: pkg_which_bin_sh
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Read the current FreeBSD repository configuration
+  slurp:
+    src: /usr/local/etc/pkg/repos/FreeBSD.conf
+  register: freebsd_repo_conf_current
+  failed_when: false
+
+- name: Collect the FreeBSD-base keys to keep
+  vars:
+    _content: "{{ freebsd_repo_conf_current.content | default('') | b64decode }}"
+    _body: >-
+      {{ (_content | regex_search('(?m)^\s*"?FreeBSD-base"?\s*:\s*\{((?:[^}]|\}(?!\s*$))*)\}\s*$', '\1')
+          or ['']) | first }}
+  set_fact:
+    freebsd_base_enabled: "{{ pkg_which_bin_sh.stdout is match('FreeBSD-') }}"
+    freebsd_base_entries: >-
+      {{ _body | regex_replace('\n', ',') | split(',') | map('trim')
+         | reject('equalto', '') | reject('match', '"?enabled"?\s*[:=]') | list }}
+
 - name: Configure default FreeBSD repositories
   copy:
     content: |
@@ -20,7 +51,10 @@
           enabled: yes
       }
       FreeBSD-base: {
-          enabled: yes
+      {% for _entry in freebsd_base_entries %}
+          {{ _entry }},
+      {% endfor %}
+          enabled: {{ 'yes' if freebsd_base_enabled else 'no' }}
       }
     dest: /usr/local/etc/pkg/repos/FreeBSD.conf
     mode: "0644"
