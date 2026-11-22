@@ -505,6 +505,12 @@ post-step() {
     fi
 }
 
+is-snapshot-mount() {
+    # A snapshot mounted under .zfs/snapshot, typically by just looking
+    # at it: read-only, never written by pkg, and gone with a rollback.
+    [[ $1 == *@* ]]
+}
+
 mounted-dataset() {
     # Print the ZFS dataset mounted at a path, if any.
     zfs list -H -o mounted,mountpoint,name 2> /dev/null \
@@ -918,9 +924,11 @@ else
         _reason[lib32-dbg]="/usr/lib/debug/usr/lib32/libc.so.7.debug exists"
     fi
 
-    if non-empty-dir ${_src}/usr/tests; then
+    # Not just a non-empty /usr/tests: base.txz ships a few hundred test
+    # files of its own, but only tests.txz has the top-level Kyuafile.
+    if [ -e ${_src}/usr/tests/Kyuafile ]; then
         _selected+=(tests)
-        _reason[tests]="/usr/tests is not empty"
+        _reason[tests]="/usr/tests/Kyuafile exists"
     fi
 fi
 
@@ -1068,6 +1076,10 @@ fi
 _readonly=()
 
 mount -p | while read _dev _mountpoint _fstype _options _rest; do
+    if is-snapshot-mount ${_dev}; then
+        continue
+    fi
+
     case ${_fstype} in
         zfs|ufs|nullfs|tmpfs)
             ;;
@@ -1300,7 +1312,7 @@ if [ "${_mode}" = "be" ]; then
     # there too, so the chroot needs to see them where they really are. A
     # filesystem mounted from inside a jail is listed with its jail-relative
     # path, which resolves to nothing out here.
-    _var_mounts=( ${(f)"$(mount -p | awk '$2 ~ "^/var(/|$)" { print $2 }')"} )
+    _var_mounts=( ${(f)"$(mount -p | awk '$2 ~ "^/var(/|$)" && $1 !~ /@/ { print $2 }')"} )
 
     for _mountpoint in ${_var_mounts[@]}; do
         if [ ! -d ${_mountpoint} ]; then
@@ -1373,6 +1385,10 @@ else
                         continue
                         ;;
                 esac
+
+                if is-snapshot-mount ${_dev}; then
+                    continue
+                fi
 
                 if [ "${_fstype}" != "zfs" ] || [[ ${_dev} != ${_dataset}/* ]]; then
                     warning "${_mountpoint} is not part of ${_dataset}: no automatic rollback"
@@ -1594,6 +1610,10 @@ if [ "${_mode}" = "be" ]; then
     _root_dataset=$(mounted-dataset /)
 
     mount -p | while read _dev _mountpoint _fstype _rest; do
+        if is-snapshot-mount ${_dev}; then
+            continue
+        fi
+
         case ${_fstype} in
             zfs|ufs|nullfs)
                 ;;
@@ -1795,8 +1815,13 @@ ${_tpkg[@]} check -s -q -x '^FreeBSD-' > ${_report_dir}/check.txt 2>&1 || true
 
 # Configuration files are expected to differ (they keep local changes), as
 # are files on the /var filesystems the running system keeps using. Any
-# other mismatch means a file was not written.
+# other mismatch means a file was not written. pkg's own warnings are not
+# about files: the host's pkg working on a 14.x root warns that it is
+# built for another major version.
 awk '
+    /^pkg: Warning: / {
+        next
+    }
     {
         path = $NF
         if (path ~ "^/(etc|root|var)/" || path ~ "^/\\.(cshrc|profile)$" || path ~ "^/boot/(loader\\.conf|device\\.hints)$")
@@ -1805,7 +1830,7 @@ awk '
     }
 ' ${_report_dir}/check.txt > ${_report_dir}/check-fatal.txt || true
 
-_mismatch_count=$(grep -c . ${_report_dir}/check.txt || true)
+_mismatch_count=$(grep -v '^pkg: Warning: ' ${_report_dir}/check.txt | grep -c . || true)
 _fatal_count=$(grep -c . ${_report_dir}/check-fatal.txt || true)
 
 if [ ${_mismatch_count} -gt ${_fatal_count} ]; then
