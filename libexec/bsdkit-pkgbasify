@@ -821,7 +821,9 @@ orphan-keep-reason() {
     #   now /lib/libcap_dns.so.2);
     # - kernel modules that are loaded, or named in loader.conf or
     #   rc.conf;
-    # - symlinks that still resolve (/usr/bin/python).
+    # - symlinks that still resolve (/usr/bin/python), except in
+    #   /boot/kernel, where they are old module names and follow the
+    #   module rule.
     #
     # Symlinks resolve inside the target, one level: base.txz's links point
     # at a file, not at another link.
@@ -837,7 +839,9 @@ orphan-keep-reason() {
         fi
     done
 
-    if [ -L ${_target}${_file} ]; then
+    # In /boot/kernel a link is an old module name (fuse.ko -> fusefs.ko,
+    # if_tap.ko -> if_tuntap.ko): judged as a module below, by the name.
+    if [ -L ${_target}${_file} ] && [[ ${_file} != /boot/kernel/* ]]; then
         _link=$(readlink ${_target}${_file}) || return 1
 
         if [[ ${_link} == /* ]]; then
