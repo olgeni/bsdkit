@@ -702,7 +702,9 @@ list-orphans() {
         fi
 
         if [ -d ${_target}${_dir} ]; then
-            find ${_target}${_dir} \( -type f -o -type l \) | sed -e "s|^${_target}||"
+            # One path per line: a name with a newline in it (a jail's root
+            # can create one) would split into a line the host then acts on.
+            find ${_target}${_dir} \( -type f -o -type l \) ! -name $'*\n*' | sed -e "s|^${_target}||"
         fi
     done | sort -u | comm -23 - ${_report_dir}/owned.txt > ${_report_dir}/orphans.txt
 
@@ -896,7 +898,22 @@ orphan-keep-reason() {
 
 retire-orphan() {
     # Move an orphan into the report directory, where it can be put back
-    # from.
+    # from. The path comes from file names under the target: anything not
+    # inside one of the orphan directories is refused.
+    local _dir
+    local _inside="no"
+
+    for _dir in ${ORPHAN_DIRS[@]}; do
+        if [[ $1 == ${_dir}/* ]]; then
+            _inside="yes"
+        fi
+    done
+
+    if ! is-yes ${_inside} || [[ $1 == */../* || $1 == */./* || $1 == *$'\n'* ]]; then
+        warning "Not moving ${(q)1}: not a path inside the orphan directories"
+        return 1
+    fi
+
     mkdir -p ${_report_dir}/orphans${1:h}
     # The loaders are schg; securelevel was checked to be 0 or less.
     chflags -h 0 ${_target}$1 || return 1
