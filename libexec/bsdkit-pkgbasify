@@ -717,6 +717,7 @@ list-orphans() {
 _orphan_needed=()
 _orphan_config=""
 _orphan_unpackaged=()    # directories of components installed without packages
+typeset -A _orphan_packaged_libs   # class:name -> packaged library of that name
 _orphans_moved=0
 _orphans_kept=0
 _orphans_modules="no"    # a kernel module was moved: linker.hints is stale
@@ -753,6 +754,15 @@ load-orphan-context() {
         _orphan_needed+=( ${(f)"$(needed-by-local)"} ) || return 1
     fi
 
+    # Libraries that moved between releases (15 put the casper services in
+    # /lib instead of /lib/casper, and libc++.so.1 and librt.so.1 in /lib
+    # instead of /usr/lib) leave the old copy behind under the same name.
+    _orphan_packaged_libs=()
+
+    for _file in ${(f)"$(grep -E '^/(lib|usr/lib|usr/lib32)(/casper|/compat)?/[^/]+\.so\.[0-9]' ${_report_dir}/owned.txt || true)"}; do
+        _orphan_packaged_libs[$(library-class ${_file}):${_file:t}]=${_file}
+    done
+
     _orphan_config=""
 
     for _file in ${_target}/boot/loader.conf ${_target}/boot/loader.conf.local \
@@ -787,6 +797,15 @@ load-orphan-context() {
     _orphans_modules="no"
 }
 
+library-class() {
+    # 32-bit libraries only stand in for 32-bit ones.
+    if [[ $1 == /usr/lib32/* ]]; then
+        echo lib32
+    else
+        echo native
+    fi
+}
+
 orphan-keep-reason() {
     # Print why an orphan must stay in place and return 0, or return 1 if
     # nothing shows it is still in use. A file in a base directory that no
@@ -797,7 +816,9 @@ orphan-keep-reason() {
     #   files of a component that was not converted);
     # - shared libraries that installed packages or software in
     #   /usr/local still link against (an old libcrypto.so.30 under a
-    #   port built on 14);
+    #   port built on 14), unless a package installs a library of the
+    #   same name and class elsewhere (/lib/casper/libcap_dns.so.2,
+    #   now /lib/libcap_dns.so.2);
     # - kernel modules that are loaded, or named in loader.conf or
     #   rc.conf;
     # - symlinks that still resolve (/usr/bin/python).
@@ -854,9 +875,16 @@ orphan-keep-reason() {
             echo "loaded"
             return 0
         fi
-    elif [[ ${_name} == *.so.<-> || ${_name} == *.so.<->.* ]] && (( ${_orphan_needed[(Ie)${_name}]} )); then
-        echo "needed by installed packages or by software in /usr/local"
-        return 0
+    elif [[ ${_name} == *.so.<-> || ${_name} == *.so.<->.* ]]; then
+        # The packaged copy is the one the runtime linker finds.
+        if (( ${+_orphan_packaged_libs[$(library-class ${_file}):${_name}]} )); then
+            return 1
+        fi
+
+        if (( ${_orphan_needed[(Ie)${_name}]} )); then
+            echo "needed by installed packages or by software in /usr/local"
+            return 0
+        fi
     fi
 
     return 1
