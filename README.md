@@ -156,6 +156,14 @@ These wrap the helpers in `libexec/`:
 | `relocate-venv`          | Fix the paths in a Python virtualenv after a move   |
 | `build`, `release`       | Build FreeBSD from source and produce release media |
 
+`pkgbasify -C` checks a system that is already converted. It enables the
+FreeBSD-base repository if it is off, verifies the packaged files and lists
+the files in base directories that no package owns. With `-P` it moves them
+into a report under `/var/db/bsdkit-pkgbasify`, asking for each one, or all of
+them with `-y`. Files that still look in use stay in place: libraries that
+packages or software in `/usr/local` link against, and kernel modules that are
+loaded or named in `loader.conf` or `rc.conf`.
+
 There are also cleanup commands such as `purge-be`, `purge-ko`,
 `purge-local-libdirs` and `destroy-zfs-snapshots`. As their names suggest, they
 delete things.
@@ -206,6 +214,20 @@ cannot find its package. Usual causes:
   build host;
 - the mirror still serves a cached catalogue (up to an hour after an upload):
   run `pkg update -f` again later.
+
+### FreeBSD-base repository
+
+`/etc/pkg/FreeBSD.conf` ships FreeBSD-base disabled.
+`/usr/local/etc/pkg/repos/FreeBSD.conf` turns it on only where the base system
+comes from packages: `bsdkit configure` writes `enabled: yes` when `/bin/sh`
+belongs to a `FreeBSD-*` package and `enabled: no` otherwise, and keeps any
+other key already in the block.
+
+The url and keys come from `/etc/pkg/FreeBSD.conf`, which follows the system
+across upgrades. `pkgbasify` and `upgrade-os-pkg` pin them in the overlay only
+when they differ from the stock ones: a `-r` URL, `base_latest`, or the next
+release while an upgrade is under way. `pkgbasify -C` reduces a block that only
+repeats the stock values to `enabled: yes`.
 
 ## Building cloud images
 
