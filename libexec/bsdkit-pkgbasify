@@ -704,7 +704,7 @@ list-orphans() {
         if [ -d ${_target}${_dir} ]; then
             # One path per line: a name with a newline in it (a jail's root
             # can create one) would split into a line the host then acts on.
-            find ${_target}${_dir} \( -type f -o -type l \) ! -name $'*\n*' | sed -e "s|^${_target}||"
+            find ${_target}${_dir} \( -type f -o -type l \) ! -path $'*\n*' | sed -e "s|^${_target}||"
         fi
     done | sort -u | comm -23 - ${_report_dir}/owned.txt > ${_report_dir}/orphans.txt
 
@@ -913,6 +913,20 @@ retire-orphan() {
         warning "Not moving ${(q)1}: not a path inside the orphan directories"
         return 1
     fi
+
+    # find does not follow symlinks, and a jail must be stopped for -P, but
+    # check that no directory on the way has turned into one.
+    local _path=""
+    local _component
+
+    for _component in ${(s:/:)1:h}; do
+        _path+=/${_component}
+
+        if [ -L ${_target}${_path} ]; then
+            warning "Not moving $1: ${_path} is a symlink"
+            return 1
+        fi
+    done
 
     mkdir -p ${_report_dir}/orphans${1:h}
     # The loaders are schg; securelevel was checked to be 0 or less.
