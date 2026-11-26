@@ -74,6 +74,12 @@
 - name: Configure monit service
   include_tasks: monit-service.yml
   loop:
+    # Installed by sysutils/amazon-efs-utils; only needed for mount -t efs.
+    - service: amazon-efs-mount-watchdog
+      process: amazon-efs-mount-watchdog
+      pid_file: /var/run/amazon_efs_mount_watchdog.pid
+      host_only: false
+
     - service: amazon-ssm-agent
       process: amazon-ssm-agent
       pid_file: /var/run/amazon_ssm_agent.pid
@@ -83,6 +89,18 @@
       process: httpd
       pid_file: /var/run/httpd.pid
       host_only: false
+
+    # autofs has no rc script of its own: autofs_enable starts automountd
+    # and autounmountd, which serve the /efs map on AWS (bsdkit_sysprep).
+    - service: automountd
+      process: automountd
+      pid_file: /var/run/automountd.pid
+      host_only: true
+
+    - service: autounmountd
+      process: autounmountd
+      pid_file: /var/run/autounmountd.pid
+      host_only: true
 
     - service: blacklistd
       process: blacklistd
