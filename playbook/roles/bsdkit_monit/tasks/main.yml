@@ -166,6 +166,13 @@
       tests:
         - if failed port 53 use type udp protocol dns then restart
 
+    # The rc script runs mediamtx under daemon -p, so the pidfile names
+    # mediamtx itself, not the daemon(8) supervisor.
+    - service: mediamtx
+      process: mediamtx
+      pid_file: /var/run/mediamtx/mediamtx.pid
+      host_only: false
+
     - service: milter-opendkim
       process: opendkim
       pid_file: /var/run/milteropendkim/pid
