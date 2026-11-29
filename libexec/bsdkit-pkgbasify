@@ -69,6 +69,7 @@ export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/bin:/usr/local/sbin
 : ${KEEP_ORPHANS:="no"}
 : ${CHECK_ONLY:="no"}
 : ${PURGE_ORPHANS:="no"}
+: ${INSTALL_SRC:="no"}
 : ${VERBOSE:="no"}
 : ${COMPONENTS:=""}
 : ${EXCLUDE_COMPONENTS:=""}
@@ -134,7 +135,7 @@ usage() {
     cat >&2 << EOF
 usage: ${SCRIPT_NAME} [-eEfFhknOty] [-b name] [-c components] [-d destdir]
        [-r url] [-v] [-x components]
-       ${SCRIPT_NAME} -C [-Pvy] [-d destdir]
+       ${SCRIPT_NAME} -C [-PSvy] [-d destdir]
 
 Convert a base system installed from distribution sets to pkgbase
 (FreeBSD 15.0 or later).
@@ -154,26 +155,31 @@ Convert a base system installed from distribution sets to pkgbase
             of a directory, for inspection
   -n        Dry run: run every check and show the plan, change nothing
   -O        Leave the files no package owns in place (by default they are
-            moved into the report directory)
+            moved into the report directory, or deleted under /usr/src)
   -P        With -C, move the files no package owns into the report
             directory, asking for each one; with -y, move every one that
             does not look in use without asking
   -r url    Repository URL (default: derived from freebsd-version)
+  -S        With -C, install the src packages into /usr/src (over a tree
+            no package owns, whose remaining files are then deleted)
   -t        Activate the boot environment for the next boot only
   -v        Verbose: list the packages and the files reported
   -x list   Leave out these components (comma separated)
   -y        Do not ask for confirmation
 
 Components: ${ALL_COMPONENTS[*]}
-Detected from the files present when -c is not given; src is never
-installed unless asked for.
+Detected from the files present when -c is not given: src when /usr/src
+holds a source tree that is not a git or svn checkout. The packages are
+installed over it and the files they do not own are deleted. In a boot
+environment, a /usr/src that is a separate filesystem (as on the stock
+ZFS layout) is shared with it, like /var, and snapshotted first.
 
 -f overrides: a repository whose FreeBSD_version or patch level differs
 from the system's, a kernel that is not one of the packaged ones (it is
 replaced), packaged files under /etc that are symlinks, low disk space, a
-separate /root filesystem in place, src over a VCS checkout. It also
-finishes a conversion that stopped halfway or left the system partially
-converted; on a system already converted it does nothing.
+separate /root filesystem in place, src over a VCS checkout or a nullfs
+mount. It also finishes a conversion that stopped halfway or left the
+system partially converted; on a system already converted it does nothing.
 EOF
     exit ${1:-64}
 }
@@ -181,7 +187,7 @@ EOF
 _conversion_opts=""
 
 OPTIND=1
-while getopts "b:c:Cd:eEfFhknOPr:tvx:y" OPT; do
+while getopts "b:c:Cd:eEfFhknOPr:Stvx:y" OPT; do
     case ${OPT} in
         b)
             BOOTENV_NAME=${OPTARG}
@@ -231,6 +237,9 @@ while getopts "b:c:Cd:eEfFhknOPr:tvx:y" OPT; do
         P)
             PURGE_ORPHANS="yes"
             ;;
+        S)
+            INSTALL_SRC="yes"
+            ;;
         r)
             REPO_URL=${OPTARG}
             _conversion_opts+=" -r"
@@ -269,6 +278,10 @@ if is-yes ${PURGE_ORPHANS} && ! is-yes ${CHECK_ONLY}; then
     error "-P needs -C"
 fi
 
+if is-yes ${INSTALL_SRC} && ! is-yes ${CHECK_ONLY}; then
+    error "-S needs -C (a conversion installs the src packages when /usr/src holds a tree, or with -c)"
+fi
+
 for _component in $(split-list "${COMPONENTS}") $(split-list "${EXCLUDE_COMPONENTS}"); do
     if (( ! ${ALL_COMPONENTS[(Ie)${_component}]} )); then
         error "Unknown component '${_component}' (valid: ${ALL_COMPONENTS[*]})"
@@ -305,7 +318,8 @@ _be_mounted="no"
 _be_mount=""
 _mounts=()               # mount points we created, in mount order
 _snapshot=""             # recursive snapshot of the target, dataset@name
-_var_snapshots=()        # snapshots of the shared /var datasets
+_shared_snapshots=()     # snapshots of the shared /var and /usr/src datasets
+_shared_src="no"         # /usr/src is a filesystem shared with the boot environment
 _report_dir=""
 _jail_jid=""             # a jail running on DESTDIR
 _repo_file=""
@@ -489,8 +503,8 @@ cleanup() {
         fi
     fi
 
-    if [ ${#_var_snapshots[@]} -gt 0 ]; then
-        message "Snapshots of the shared /var datasets: ${_var_snapshots[*]}"
+    if [ ${#_shared_snapshots[@]} -gt 0 ]; then
+        message "Snapshots of the shared datasets: ${_shared_snapshots[*]}"
     fi
 
     return ${_status}
@@ -583,10 +597,14 @@ is-snapshot-mount() {
     [[ $1 == *@* ]]
 }
 
-mounted-dataset() {
-    # Print the ZFS dataset mounted at a path, if any.
-    zfs list -H -o mounted,mountpoint,name 2> /dev/null \
-        | awk -v m="$1" '$1 == "yes" && $2 == m && !n++ { print $3 }' || true
+snapshot-shared-src() {
+    # Pkg writes into the running system's /usr/src: keep a way back.
+    local _dataset=$(mounted-dataset /usr/src)
+
+    if [ -n "${_dataset}" ]; then
+        zfs snapshot ${_dataset}@${SCRIPT_NAME}-${_stamp}
+        _shared_snapshots+=(${_dataset}@${SCRIPT_NAME}-${_stamp})
+    fi
 }
 
 kernel-ident() {
@@ -1262,6 +1280,89 @@ purge-orphans() {
     fi
 }
 
+check-src() {
+    # Where /usr/src stands; with -S, put it under the src packages, as a
+    # conversion would have (see remove-unowned-src for what goes).
+    local _state=$(src-tree-state "${_target}" ${_tpkg[@]})
+
+    case ${_state} in
+        packaged)
+            if is-yes ${INSTALL_SRC}; then
+                message "/usr/src is already managed by pkg"
+            fi
+
+            return 0
+            ;;
+        vcs|shared)
+            local _what="a VCS checkout"
+
+            if [ "${_state}" = "shared" ]; then
+                _what="a nullfs mount"
+            fi
+
+            if is-yes ${INSTALL_SRC}; then
+                error "/usr/src is ${_what}: not installing the src packages over it"
+            fi
+
+            return 0
+            ;;
+        absent)
+            if ! is-yes ${INSTALL_SRC}; then
+                return 0
+            fi
+            ;;
+        unmanaged)
+            if ! is-yes ${INSTALL_SRC}; then
+                message "/usr/src is not managed by pkg: -S installs the src packages over it (upgrade-os-pkg does too)"
+                return 0
+            fi
+            ;;
+    esac
+
+    run-logged ${_tpkg[@]} update -q -r ${REPO_NAME} || error "Cannot update the ${REPO_NAME} catalogue"
+
+    local _remote=$(${_tpkg[@]} rquery -U -r ${REPO_NAME} '%v' FreeBSD-src 2> /dev/null) || _remote=""
+
+    if [ -z "${_remote}" ]; then
+        error "The ${REPO_NAME} repository has no FreeBSD-src"
+    fi
+
+    local _runtime=$(${_tpkg[@]} query '%v' FreeBSD-runtime 2> /dev/null) || _runtime=""
+
+    if [ "${_remote}" != "${_runtime}" ]; then
+        warning "The repository has FreeBSD-src ${_remote}, but the system has FreeBSD-runtime ${_runtime:-unknown}"
+    fi
+
+    if [ "${_state}" = "unmanaged" ]; then
+        message "The packages overwrite the files in /usr/src; the ones they do not own are deleted afterwards"
+    fi
+
+    if ! confirm "Install FreeBSD-src ${_remote} into ${_target}/usr/src?"; then
+        message "Not installing the src packages"
+        return 0
+    fi
+
+    local _dataset=$(mounted-dataset ${_target}/usr/src)
+
+    if [ -n "${_dataset}" ]; then
+        zfs snapshot ${_dataset}@${SCRIPT_NAME}-${_stamp}
+        message "The previous /usr/src is in ${_dataset}@${SCRIPT_NAME}-${_stamp}; destroy it once satisfied"
+    fi
+
+    message "Installing the src packages"
+    run-logged ${_tpkg[@]} install -y -U -r ${REPO_NAME} FreeBSD-set-src || error "Could not install the src packages"
+
+    if remove-unowned-src "${_target}" ${_report_dir}/src-removed.txt ${_tpkg[@]}; then
+        local _removed=$(grep -c . ${_report_dir}/src-removed.txt || true)
+
+        if [ ${_removed} -gt 0 ]; then
+            message "Deleted ${_removed} files under /usr/src that no package owns (see src-removed.txt)"
+        fi
+    else
+        _failures+=("could not delete the files under /usr/src that no package owns")
+    fi
+}
+
 if is-yes ${CHECK_ONLY}; then
     # Nothing to undo on the way out but the devfs mount.
     _done="yes"
@@ -1303,7 +1404,7 @@ if is-yes ${CHECK_ONLY}; then
     if [ -n "${_target}" ]; then
         _jail_jid=$(jls jid path 2> /dev/null | awk -v p="${_target}" '$2 == p && !n++ { print $1 }') || _jail_jid=""
 
-        if [ -n "${_jail_jid}" ] && is-yes ${PURGE_ORPHANS}; then
+        if [ -n "${_jail_jid}" ] && { is-yes ${PURGE_ORPHANS} || is-yes ${INSTALL_SRC} }; then
             error "Jail ${_jail_jid} is running on ${_target}: stop it first"
         fi
     fi
@@ -1315,13 +1416,17 @@ if is-yes ${CHECK_ONLY}; then
 
     _kernel_package=$(${_tpkg[@]} which -q /boot/kernel/kernel 2> /dev/null) || _kernel_package=""
 
+    _failures=()
+
+    # The repository first: -S installs from it. Then the src packages, so
+    # the checks below cover what they installed.
+    check-repo
+    check-src
+
     ${_tpkg[@]} query -g '%Fp' 'FreeBSD-*' | sort -u > ${_report_dir}/files.txt
 
     message "Checking ${_target:-/}: $(${_tpkg[@]} query -g '%n' 'FreeBSD-*' | grep -c . || true) packages, $(wc -l < ${_report_dir}/files.txt | tr -d ' ') files"
 
-    _failures=()
-
-    check-repo
     check-missing
 
     if [ -s ${_report_dir}/missing.txt ]; then
@@ -1698,6 +1803,21 @@ else
         _selected+=(tests)
         _reason[tests]="/usr/tests/Kyuafile exists"
     fi
+
+    # A checkout is updated with its own tools, and a nullfs mount (a jail
+    # given the host's tree) by whoever shares it.
+    case $(src-tree-state "${_src}" ${_apkg[@]}) in
+        vcs)
+            message "/usr/src is a VCS checkout: not converting it to the src packages"
+            ;;
+        shared)
+            message "/usr/src is a nullfs mount: not converting it to the src packages"
+            ;;
+        unmanaged)
+            _selected+=(src)
+            _reason[src]="/usr/src/Makefile exists"
+            ;;
+    esac
 fi
 
 for _component in $(split-list "${EXCLUDE_COMPONENTS}"); do
@@ -1715,10 +1835,19 @@ if (( ! ${_selected[(Ie)base]} )); then
     error "The base component cannot be left out"
 fi
 
+# Kept for the end: a tree let through with -f is overwritten, but what
+# the packages do not own there (.git, the sharer's files) is not deleted.
+_src_state=$(src-tree-state "${_src}" ${_apkg[@]})
+
 if (( ${_selected[(Ie)src]} )); then
-    if [ -e ${_src}/usr/src/.git ] || [ -e ${_src}/usr/src/.svn ]; then
-        refuse "/usr/src is a VCS checkout, and the src component would overwrite it"
-    fi
+    case ${_src_state} in
+        vcs)
+            refuse "/usr/src is a VCS checkout, and the src component would overwrite it"
+            ;;
+        shared)
+            refuse "/usr/src is a nullfs mount, and the src component would overwrite the tree it shares"
+            ;;
+    esac
 fi
 
 # ---------------------------------------------------------------------------
@@ -1839,8 +1968,11 @@ mount -p | while read _dev _mountpoint _fstype _options _rest; do
     esac
 
     if [ "${_mode}" = "be" ]; then
-        # Only the /var filesystems are shared with the boot environment.
+        # Only the /var filesystems are shared with the boot environment,
+        # and /usr/src when the src packages are installed there.
         if [[ ${_mountpoint} == /var || ${_mountpoint} == /var/* ]]; then
+            _readonly+=(${_mountpoint})
+        elif [ "${_mountpoint}" = "/usr/src" ] && (( ${_selected[(Ie)src]} )); then
             _readonly+=(${_mountpoint})
         fi
     elif [ -z "${_src}" ]; then
@@ -2075,9 +2207,22 @@ if [ "${_mode}" = "be" ]; then
 
         if [ -n "${_dataset}" ]; then
             zfs snapshot ${_dataset}@${SCRIPT_NAME}-${_stamp}
-            _var_snapshots+=(${_dataset}@${SCRIPT_NAME}-${_stamp})
+            _shared_snapshots+=(${_dataset}@${SCRIPT_NAME}-${_stamp})
         fi
     done
+
+    # A separate /usr/src (the stock ZFS layout has one) is not cloned:
+    # installed into the clone's own directory, the sources would be
+    # hidden by it at boot. Share it instead, as with /var, so the tree
+    # the system boots with is the packaged one and later upgrades,
+    # which share it the same way, keep it current.
+    if (( ${_selected[(Ie)src]} )) && separate-src-filesystem; then
+        mkdir -p ${_target}/usr/src
+        snapshot-shared-src
+        mount -t nullfs /usr/src ${_target}/usr/src
+        _mounts+=(${_target}/usr/src)
+        _shared_src="yes"
+    fi
 
     mount -t devfs devfs ${_target}/dev
     _mounts+=(${_target}/dev)
@@ -2108,6 +2253,10 @@ else
         _snapshot=${_dataset}@${SCRIPT_NAME}-${_stamp}
     else
         warning "${_target:-/} is not a ZFS dataset of its own: no snapshot to roll back to"
+    fi
+
+    if [ "${_mode}" = "live" ] && (( ${_selected[(Ie)src]} )) && separate-src-filesystem; then
+        snapshot-shared-src
     fi
 
     if [ "${_mode}" = "destdir" ]; then
@@ -2425,6 +2574,10 @@ if [ "${_mode}" = "be" ]; then
             continue
         fi
 
+        if [ "${_mountpoint}" = "/usr/src" ] && is-yes ${_shared_src}; then
+            continue
+        fi
+
         # Children of the boot environment are cloned with it.
         if [ -n "${_root_dataset}" ] && [[ ${_dev} == ${_root_dataset}/* ]]; then
             continue
@@ -2687,6 +2840,23 @@ if [ ${#_failures[@]} -eq 0 ] && [ -s ${_report_dir}/orphans.txt ]; then
     move-orphans || warning "Could not move the files no package owns; see orphans.txt"
 fi
 
+# The tree the src packages went over: files dropped since its release,
+# and changes made to it for testing (real work happens in checkouts,
+# which are never converted). Deleted rather than kept, as upgrade-os-pkg
+# does when it adds the packages later.
+if [ ${#_failures[@]} -eq 0 ] && (( ${_selected[(Ie)src]} )) && ! is-yes ${KEEP_ORPHANS} \
+    && [[ ${_src_state} != (vcs|shared) ]]; then
+    if remove-unowned-src "${_target}" ${_report_dir}/src-removed.txt ${_tpkg[@]}; then
+        _src_removed=$(grep -c . ${_report_dir}/src-removed.txt || true)
+
+        if [ ${_src_removed} -gt 0 ]; then
+            message "Deleted ${_src_removed} files under /usr/src that no package owns (see src-removed.txt)"
+        fi
+    else
+        warning "Could not delete the files under /usr/src that no package owns"
+    fi
+fi
+
 if [ ${#_failures[@]} -gt 0 ]; then
     for _failure in ${_failures[@]}; do
         warning "Verification failed: ${_failure}"
@@ -2783,7 +2953,7 @@ fi
 message "Report: ${_report_note}"
 message "The boot loader on the EFI partition is not updated; 'bsdkit upgrade-loader' does that."
 
-if [ ${#_var_snapshots[@]} -gt 0 ]; then
-    message "Snapshots of the shared /var datasets, to destroy once satisfied: ${_var_snapshots[*]}"
-    _var_snapshots=()
+if [ ${#_shared_snapshots[@]} -gt 0 ]; then
+    message "Snapshots of the shared datasets, to destroy once satisfied: ${_shared_snapshots[*]}"
+    _shared_snapshots=()
 fi

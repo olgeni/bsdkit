@@ -272,3 +272,110 @@ point-pkgbase-repo() {
         set-pkgbase-repo-url "${_file}" "${_url}" ${_major} "${_fingerprints}"
     fi
 }
+
+mounted-dataset() {
+    # Print the ZFS dataset mounted at a path, if any.
+    zfs list -H -o mounted,mountpoint,name 2> /dev/null \
+        | awk -v m="$1" '$1 == "yes" && $2 == m && !n++ { print $3 }' || true
+}
+
+separate-src-filesystem() {
+    # True if the running system's /usr/src is a filesystem of its own
+    # outside the root dataset and its children: a boot environment does
+    # not clone it, and the root's recursive snapshot does not cover it.
+    is-mount-point /usr/src || return 1
+
+    local _root_dataset=$(mounted-dataset /)
+    local _src_dataset=$(mounted-dataset /usr/src)
+
+    [ -z "${_root_dataset}" ] || [ -z "${_src_dataset}" ] || [[ ${_src_dataset} != ${_root_dataset}/* ]]
+}
+
+src-tree-state() {
+    # Report what /usr/src under root holds:
+    #   packaged  - FreeBSD-src is installed: pkg keeps it up to date
+    #   vcs       - a git or svn checkout, not for the packages to touch
+    #   shared    - a nullfs mount (a jail given the host's tree), which
+    #               belongs to whoever shares it
+    #   unmanaged - a source tree no package owns (src.txz, an old copy)
+    #   absent    - no source tree
+    # The rest of the arguments are the pkg command for the root, such as
+    # "pkg -c /mnt".
+
+    local _root=${1%/}
+    shift
+
+    local _srcdir=${_root}/usr/src
+
+    if "$@" info -e FreeBSD-src > /dev/null 2>&1; then
+        echo "packaged"
+    elif [ -e ${_srcdir}/.git ] || [ -e ${_srcdir}/.svn ]; then
+        echo "vcs"
+    elif [ "$(mount -p | awk -v d="${_srcdir}" '$2 == d { t = $3 } END { print t }')" = "nullfs" ]; then
+        echo "shared"
+    elif [ -f ${_srcdir}/Makefile ]; then
+        echo "unmanaged"
+    else
+        echo "absent"
+    fi
+}
+
+remove-unowned-src() {
+    # Delete the files under root/usr/src that no package owns, once the
+    # src packages are installed over an older tree: files dropped since
+    # that release, and local changes that were only ever tests. The paths
+    # removed go to list, one per line. Directories left empty go too,
+    # unless a package owns them. The rest of the arguments are the pkg
+    # command for the root.
+
+    setopt localoptions pipefail
+
+    local _root=${1%/}
+    local _list=$2
+    shift 2
+
+    local _srcdir=${_root}/usr/src
+
+    if [ ! -d ${_srcdir} ]; then
+        : > ${_list}
+        return 0
+    fi
+
+    local _owned=$(mktemp -t bsdkit-src.XXXXXX)
+
+    {
+        "$@" query -a '%Fp' && "$@" query -a '%D'
+    } | awk 'index($0, "/usr/src/") == 1' | LC_ALL=C sort -u > ${_owned} || { rm -f ${_owned}; return 1 }
+
+    # An empty or partial answer from pkg would make the whole tree look
+    # unowned.
+    if ! grep -qx /usr/src/Makefile ${_owned}; then
+        rm -f ${_owned}
+        : > ${_list}
+        return 1
+    fi
+
+    # find does not follow symlinks, so every path is a real one beneath
+    # the tree. One path per line: a name with a newline in it would split
+    # into a line that names another file.
+    find ${_srcdir} \( -type f -o -type l \) ! -path $'*\n*' \
+        | sed -e "s|^${_root}||" | LC_ALL=C sort -u \
+        | LC_ALL=C comm -23 - ${_owned} > ${_list} || { rm -f ${_owned}; return 1 }
+
+    local _file
+
+    while IFS= read -r _file; do
+        rm -f "${_root}${_file}" || { rm -f ${_owned}; return 1 }
+    done < ${_list}
+
+    # Deepest first, so a parent is tried after its children are gone;
+    # rmdir refuses the ones that still hold something.
+    find ${_srcdir} -mindepth 1 -type d ! -path $'*\n*' \
+        | sed -e "s|^${_root}||" | LC_ALL=C sort -u \
+        | LC_ALL=C comm -23 - ${_owned} | LC_ALL=C sort -r \
+        | while IFS= read -r _file; do
+            rmdir "${_root}${_file}" 2> /dev/null || true
+        done
+
+    rm -f ${_owned}
+}

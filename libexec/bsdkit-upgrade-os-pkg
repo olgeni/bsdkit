@@ -37,6 +37,11 @@ export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/bin:/usr/local/sbin
 
 _fetch_repo_dir=""
 
+# Snapshot of the running system's /usr/src, which a boot environment
+# shares rather than clones.
+_src_snapshot=""
+_shared_src_dataset=""   # dataset of a separate /usr/src shared with the boot environment
+
 # Root the mounts are made under. Kept separate from DESTDIR so cleanup can
 # still find them after DESTDIR has been reassigned.
 _mount_root=""
@@ -85,6 +90,12 @@ cleanup() {
         fi
 
         bectl destroy -F ${BOOTENV_NAME} > /dev/null 2>&1 || true
+    fi
+
+    # Destroying the boot environment does not undo what pkg wrote there.
+    if [ -n "${_src_snapshot}" ]; then
+        message "The shared /usr/src before the upgrade is in ${_src_snapshot}; destroy it once satisfied"
+        _src_snapshot=""
     fi
 }
 
@@ -192,6 +203,29 @@ case ${_install_type} in
         ;;
 esac
 
+# A source tree no package owns (from src.txz, left out of the conversion)
+# would fall behind the system it describes: the src packages are added to
+# it once the system is upgraded. A checkout is left to its own tools.
+_src_pkg=(pkg)
+
+if [ -n "${DESTDIR}" ]; then
+    _src_pkg=(pkg -c ${DESTDIR})
+fi
+
+_src_state=$(src-tree-state "${DESTDIR}" ${_src_pkg[@]})
+
+case ${_src_state} in
+    vcs)
+        message "/usr/src is a VCS checkout: leaving it alone"
+        ;;
+    shared)
+        message "/usr/src is a nullfs mount: leaving it to whoever shares it"
+        ;;
+    unmanaged)
+        message "/usr/src is not managed by pkg: the src packages will be installed over it"
+        ;;
+esac
+
 if [ -z "${BSDKIT_VERSION}" ]; then
     BSDKIT_VERSION="$(get-os-version ${DESTDIR:-/})"
     message "Using current version: ${BSDKIT_VERSION}"
@@ -254,8 +288,13 @@ fi
 if [ -n "${DESTDIR}" ]; then
     _mount_root=${DESTDIR}
 
-    if is-mounted /usr/src; then
+    # A separate /usr/src is not cloned with the boot environment: shared,
+    # the src packages upgrade the tree the new system will boot with.
+    # Only for a boot environment: a directory (a jail) has its own.
+    if is-yes ${_bootenv_mounted} && separate-src-filesystem; then
         _mountpoint_list+=("/usr/src")
+
+        _shared_src_dataset=$(mounted-dataset /usr/src)
     fi
 
     if is-mounted /usr/ports; then
@@ -358,12 +397,29 @@ fi
 message "Updating FreeBSD-base catalogue"
 ${_pkg[@]} update -f -r FreeBSD-base
 
+_install_src="no"
+
+if [ "${_src_state}" = "unmanaged" ]; then
+    if [ -n "$(${_pkg[@]} rquery -r FreeBSD-base '%n' FreeBSD-set-src 2> /dev/null)" ]; then
+        _install_src="yes"
+    else
+        warning "The repository has no FreeBSD-set-src: /usr/src stays as it is"
+    fi
+fi
+
 if is-yes ${FETCH_ONLY}; then
     message "Fetching packages"
     ${_pkg[@]} fetch -y -u -r FreeBSD-base
+
+    if is-yes ${_install_src}; then
+        ${_pkg[@]} fetch -y -d -r FreeBSD-base FreeBSD-set-src
+    fi
+
     message "Packages downloaded successfully"
     exit 0
 fi
+
+_upgrade_base="yes"
 
 if ! is-yes ${FORCE_UPGRADE}; then
     # Capture the output first: fgrep -q at the end of the pipeline could
@@ -373,13 +429,48 @@ if ! is-yes ${FORCE_UPGRADE}; then
 
     if [[ "${_pkg_output}" == *"Your packages are up to date"* ]]; then
         message "No updates available for ${BSDKIT_VERSION}"
-        _bootenv_unused="yes"
-        exit 0
+        _upgrade_base="no"
+
+        if ! is-yes ${_install_src}; then
+            _bootenv_unused="yes"
+            exit 0
+        fi
     fi
 fi
 
-message "Upgrading base packages"
-${_pkg[@]} upgrade -y -r FreeBSD-base
+# Taken only now that pkg is about to write: a run that changes nothing
+# leaves no snapshot behind.
+if [ -n "${_shared_src_dataset}" ] && [[ ${_src_state} == (packaged|unmanaged) ]]; then
+    _src_snapshot=${_shared_src_dataset}@${SCRIPT_NAME}-$(date +%Y%m%d-%H%M%S)
+    zfs snapshot ${_src_snapshot}
+fi
+
+if is-yes ${_upgrade_base}; then
+    message "Upgrading base packages"
+    ${_pkg[@]} upgrade -y -r FreeBSD-base
+fi
+
+if is-yes ${_install_src}; then
+    message "Installing the src packages over /usr/src"
+    ${_pkg[@]} install -y -r FreeBSD-base FreeBSD-set-src
+
+    # What the packages do not own is the old tree's: files dropped since
+    # its release, and changes made to it for testing.
+    _src_removed_list=$(mktemp -t ${SCRIPT_NAME}-src-removed)
+
+    # The system is upgraded by now: a failure here must not discard it.
+    if remove-unowned-src "${DESTDIR}" ${_src_removed_list} ${_pkg[@]}; then
+        _src_removed=$(grep -c . ${_src_removed_list} || true)
+
+        if [ ${_src_removed} -gt 0 ]; then
+            message "Deleted ${_src_removed} files under /usr/src that no package owns (listed in ${_src_removed_list})"
+        else
+            rm -f ${_src_removed_list}
+        fi
+    else
+        warning "Could not delete the files under /usr/src that no package owns"
+    fi
+fi
 
 _upgrade_done="yes"
 

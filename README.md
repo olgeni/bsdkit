@@ -164,6 +164,16 @@ them with `-y`. Files that still look in use stay in place: libraries that
 packages or software in `/usr/local` link against, and kernel modules that are
 loaded or named in `loader.conf` or `rc.conf`.
 
+The source tree in `/usr/src` follows the system through the `FreeBSD-src`
+and `FreeBSD-src-sys` packages (the `src` set). `pkgbasify` selects them when
+`/usr/src` holds a tree that is not a git or svn checkout or a nullfs mount, and
+`upgrade-os-pkg` adds them to a converted system whose `/usr/src` no package
+owns, as does `pkgbasify -C -S` without upgrading anything. The packages are installed over the old tree and the files they do not
+own are deleted, local changes included: real work belongs in a checkout. A
+separate `/usr/src` filesystem, as on the stock ZFS layout, is not part of a
+boot environment, so both commands share it with the new one, like `/var`,
+after taking a snapshot of it.
+
 There are also cleanup commands such as `purge-be`, `purge-ko`,
 `purge-local-libdirs` and `destroy-zfs-snapshots`. As their names suggest, they
 delete things.
