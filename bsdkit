@@ -1798,7 +1798,6 @@ __install-setup-runtime() {
         net/rclone
         net/rsync
         net/socat
-        net/zerotier
         security/gnupg
         security/openvpn
         security/portacl-rc
