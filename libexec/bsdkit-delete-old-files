@@ -93,7 +93,16 @@ fi
 # Process OLDFILES
 # Save stdin for interactive prompts
 exec 3<&0
-cat ${_distdir}/OLDFILES | while IFS=': ' read _type _path; do
+cat ${_distdir}/OLDFILES | while IFS=': ' read -r _type _path; do
+    # An empty, "." or ".." path would point the removals below at
+    # ${DESTDIR}/ itself or outside it; rm -rf with -y would take it all.
+    case "${_path}" in
+        "" | . | ./ | /* | .. | ../* | */.. | */../*)
+            warning "Ignoring unsafe OLDFILES entry: ${_type} ${_path}"
+            continue
+            ;;
+    esac
+
     case ${_type} in
         old-files)
             if [ -f "${DESTDIR}/${_path}" ] || [ -L "${DESTDIR}/${_path}" ]; then
@@ -153,7 +162,7 @@ cat ${_distdir}/OLDFILES | while IFS=': ' read _type _path; do
                         message "Removing library: ${DESTDIR}/${_path}"
                         if ! rm -f "${DESTDIR}/${_path}" 2>/dev/null; then
                             # Try again with noschg
-                            chflags noschg "${DESTDIR}/${_path}" 2>/dev/null
+                            chflags noschg "${DESTDIR}/${_path}" 2>/dev/null || true
                             rm -f "${DESTDIR}/${_path}"
                         fi
                     fi
