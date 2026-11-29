@@ -243,6 +243,11 @@ Each target rebuilds the VM from a FreeBSD ISO, installs bsdkit over SSH with
 `remote-exec`, reboots, and runs `sysprep`. The resulting disk can be uploaded
 with `bin/upload-image-aws` or `bin/upload-image-do`.
 
+`bin/upload-image-aws` takes long-term access keys from the environment, or an
+AWS CLI profile such as an SSO one with `-p PROFILE` (log in first). The
+profile path imports the image with `ImportSnapshot`, which needs the `vmimport`
+service role in the account.
+
 The VM is configured with `BSDKIT_VBOX_*` variables (`BSDKIT_VBOX_ISO`,
 `BSDKIT_VBOX_EFI`, `BSDKIT_VBOX_DISK_SIZE` and so on). Other useful targets are
 `start-vm`, `stop-vm`, `shell`, `logcat` and the snapshot targets.

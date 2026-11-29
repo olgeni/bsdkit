@@ -2,8 +2,15 @@
 #
 # upload-image-aws - Upload a VirtualBox VM image to AWS EC2
 #
-# Converts a VDI disk image to raw format and uploads it to AWS using
-# bsdec2-image-upload. The image name includes git version information.
+# Converts a VDI disk image to raw format and registers it as an AMI.
+# The image name includes git version information.
+#
+# With long-term access keys in the environment the upload goes through
+# bsdec2-image-upload. Otherwise, or with -p, it goes through the AWS
+# CLI, which also takes temporary credentials such as an SSO session
+# (log in first). That path imports the image with ImportSnapshot, so
+# the account needs the vmimport service role, or the role named in
+# IMAGE_IMPORT_ROLE.
 #
 # Required environment variables:
 #   IMAGE_BUCKET      - S3 bucket for image upload
@@ -11,11 +18,20 @@
 #   IMAGE_DESCRIPTION - Description for the AMI
 #   VM_PATH           - Path to VirtualBox VM directory
 #   VM_DISK_NAME      - Name of the VDI disk file (without extension)
-#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY - AWS credentials
+#
+# Credentials, one of:
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY - long-term access keys
+#   AWS_PROFILE or -p PROFILE                - an AWS CLI profile (SSO)
+#   anything else the AWS CLI picks up by default
+#
+# Optional environment variables:
+#   AWS_DEFAULT_REGION - Region (default: eu-central-1)
+#   IMAGE_IMPORT_ROLE  - Role for ImportSnapshot (default: vmimport)
 #
 # Options:
-#   -f FLAVOR  Add a flavor suffix to image name/description
-#   -n         Dry run (show what would be done)
+#   -f FLAVOR   Add a flavor suffix to image name/description
+#   -p PROFILE  Use this AWS CLI profile, e.g. an SSO profile
+#   -n          Dry run (show what would be done)
 #
 
 set -o errexit -o nounset -o pipefail
@@ -44,14 +60,18 @@ if [ ! -d "${VM_PATH}" ]; then
 fi
 
 DRY_RUN=false
+AWS_CLI_PROFILE=
 
-while getopts ":f:n" opt; do
+while getopts ":f:np:" opt; do
     case $opt in
     f)
         IMAGE_FLAVOR="$OPTARG"
         ;;
     n)
         DRY_RUN=true
+        ;;
+    p)
+        AWS_CLI_PROFILE="$OPTARG"
         ;;
     :)
         echo "Option -${OPTARG} requires an argument" >&2
@@ -89,20 +109,72 @@ IMAGE_FILEPATH="${VM_PATH}/${IMAGE_NAME}.raw"
 
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
 
+# Long-term keys keep going through bsdec2-image-upload, which cannot
+# sign requests with a session token. Everything else, SSO included,
+# goes through the AWS CLI.
+if [ -z "${AWS_CLI_PROFILE}" ] \
+    && [ -n "${AWS_ACCESS_KEY_ID:-}" ] \
+    && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] \
+    && [ -z "${AWS_SESSION_TOKEN:-}" ]; then
+    UPLOAD_METHOD=bsdec2
+else
+    UPLOAD_METHOD=awscli
+fi
+
+# Run the AWS CLI in the target region. --profile is passed explicitly
+# because it wins over access keys in the environment, which
+# AWS_PROFILE does not.
+awscli() {
+    if [ -n "${AWS_CLI_PROFILE}" ]; then
+        aws --profile "${AWS_CLI_PROFILE}" --region "${AWS_DEFAULT_REGION}" "$@"
+    else
+        aws --region "${AWS_DEFAULT_REGION}" "$@"
+    fi
+}
+
 echo "Image name: ${IMAGE_NAME}"
 echo "Image description: ${IMAGE_DESCRIPTION}"
+echo "Upload method: ${UPLOAD_METHOD}"
+
+if [ "${UPLOAD_METHOD}" = "awscli" ]; then
+    if ! command -v aws > /dev/null 2>&1; then
+        echo "required command missing (aws)" >&2
+        # EX_UNAVAILABLE
+        exit 69
+    fi
+
+    # Fail before the slow conversion when the SSO session has expired.
+    if ! _identity=$(awscli sts get-caller-identity --query Arn --output text); then
+        echo "AWS credentials are not usable; log in again (aws sso login${AWS_CLI_PROFILE:+ --profile ${AWS_CLI_PROFILE}})" >&2
+        exit 1
+    fi
+
+    echo "AWS identity: ${_identity}"
+fi
 
 if [ "${DRY_RUN}" = "true" ]; then
     echo "Dry run, exiting"
     exit 0
 fi
 
-require_vars AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
-
-# Remove the raw image and the credentials file on any exit,
-# including a failed conversion or upload.
+S3_KEY=
 _credentials=
-trap 'rm -f "${IMAGE_FILEPATH}" ${_credentials:+"${_credentials}"}' EXIT
+
+cleanup() {
+    rm -f "${IMAGE_FILEPATH}"
+
+    if [ -n "${_credentials}" ]; then
+        rm -f "${_credentials}"
+    fi
+
+    if [ -n "${S3_KEY}" ]; then
+        awscli s3 rm --only-show-errors "s3://${IMAGE_BUCKET}/${S3_KEY}" || :
+    fi
+}
+
+# Remove the raw image, the credentials file and the uploaded object on
+# any exit, including a failed conversion or upload.
+trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 
 echo "Stopping VM"
@@ -111,12 +183,81 @@ echo "Stopping VM"
 echo "Converting image"
 qemu-img convert -p -f vdi "${SOURCE_FILEPATH}" -O raw "${IMAGE_FILEPATH}"
 
-_credentials=$(mktemp)
+if [ "${UPLOAD_METHOD}" = "bsdec2" ]; then
+    _credentials=$(mktemp)
 
-cat >"${_credentials}" <<EOF
+    cat >"${_credentials}" <<EOF
 ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
 ACCESS_KEY_SECRET=${AWS_SECRET_ACCESS_KEY}
 EOF
 
-echo "Uploading image"
-bsdec2-image-upload --sriov --ena "${IMAGE_FILEPATH}" "${IMAGE_NAME}" "${IMAGE_DESCRIPTION}" "${AWS_DEFAULT_REGION}" "${IMAGE_BUCKET}" "${_credentials}"
+    echo "Uploading image"
+    bsdec2-image-upload --sriov --ena "${IMAGE_FILEPATH}" "${IMAGE_NAME}" "${IMAGE_DESCRIPTION}" "${AWS_DEFAULT_REGION}" "${IMAGE_BUCKET}" "${_credentials}"
+    exit 0
+fi
+
+# The AWS CLI path registers the same kind of AMI as
+# bsdec2-image-upload: x86_64, legacy BIOS, SR-IOV and ENA, and a gp3
+# root volume of at least 10 GiB.
+
+_image_size=$(stat -f %z "${IMAGE_FILEPATH}")
+_volume_size=$(( (_image_size + 1073741823) / 1073741824 ))
+if [ "${_volume_size}" -lt 10 ]; then
+    _volume_size=10
+fi
+
+S3_KEY="bsdkit-import/${IMAGE_NAME}.raw"
+
+echo "Uploading image to s3://${IMAGE_BUCKET}/${S3_KEY}"
+awscli s3 cp --only-show-errors "${IMAGE_FILEPATH}" "s3://${IMAGE_BUCKET}/${S3_KEY}"
+
+echo "Importing snapshot"
+_task_id=$(awscli ec2 import-snapshot \
+    --description "${IMAGE_NAME}" \
+    ${IMAGE_IMPORT_ROLE:+--role-name "${IMAGE_IMPORT_ROLE}"} \
+    --disk-container "Format=RAW,UserBucket={S3Bucket=${IMAGE_BUCKET},S3Key=${S3_KEY}}" \
+    --query ImportTaskId --output text)
+
+# Poll by hand: an import can outlast the CLI waiter's ten minutes.
+while :; do
+    _status=$(awscli ec2 describe-import-snapshot-tasks \
+        --import-task-ids "${_task_id}" \
+        --query 'ImportSnapshotTasks[0].SnapshotTaskDetail.[Status, Progress, StatusMessage]' \
+        --output text)
+
+    case "${_status}" in
+    completed*)
+        break
+        ;;
+    deleting* | deleted*)
+        echo "Snapshot import ${_task_id} failed: ${_status}" >&2
+        exit 1
+        ;;
+    esac
+
+    echo "  ${_status}"
+    sleep 30
+done
+
+_snapshot_id=$(awscli ec2 describe-import-snapshot-tasks \
+    --import-task-ids "${_task_id}" \
+    --query 'ImportSnapshotTasks[0].SnapshotTaskDetail.SnapshotId' \
+    --output text)
+
+echo "Registering AMI from ${_snapshot_id}"
+_image_id=$(awscli ec2 register-image \
+    --name "${IMAGE_NAME}" \
+    --description "${IMAGE_DESCRIPTION}" \
+    --architecture x86_64 \
+    --boot-mode legacy-bios \
+    --virtualization-type hvm \
+    --sriov-net-support simple \
+    --ena-support \
+    --root-device-name /dev/sda1 \
+    --block-device-mappings "DeviceName=/dev/sda1,Ebs={SnapshotId=${_snapshot_id},VolumeType=gp3,VolumeSize=${_volume_size}}" \
+    --query ImageId --output text)
+
+echo "Waiting for ${_image_id}"
+awscli ec2 wait image-available --image-ids "${_image_id}"
+
+echo "Created ${_image_id} in ${AWS_DEFAULT_REGION}"
