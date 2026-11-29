@@ -105,20 +105,14 @@ cleanup-old-src-files() {
     # Find files to remove (in existing but not in archive)
     comm -23 ${_existing_files} ${_archive_files} > ${_files_to_remove}
 
-    # Filter out files to preserve (BSDKIT kernel configs)
-    local _filtered_files=$(mktemp -t ${SCRIPT_NAME}.filtered.XXXXXX)
-    grep -v '^sys/.*/conf/BSDKIT$' ${_files_to_remove} > ${_filtered_files} || true
-
     # Remove obsolete files using xargs for speed
     local _count=0
-    if [ -s ${_filtered_files} ]; then
-        _count=$(wc -l < ${_filtered_files} | awk '{print $1}')
+    if [ -s ${_files_to_remove} ]; then
+        _count=$(wc -l < ${_files_to_remove} | awk '{print $1}')
         # NUL-separate the names: xargs would split them on blanks and
         # choke on quotes.
-        (cd "${_srcdir}" && tr '\n' '\0' < ${_filtered_files} | xargs -0 -n 100 rm -f)
+        (cd "${_srcdir}" && tr '\n' '\0' < ${_files_to_remove} | xargs -0 -n 100 rm -f)
     fi
-
-    rm -f ${_filtered_files}
 
     if [ ${_count} -gt 0 ]; then
         message "Removed ${_count} obsolete source files"
@@ -128,7 +122,7 @@ cleanup-old-src-files() {
     find "${_srcdir}" -type d -empty -delete 2>/dev/null || true
 
     # Clean up temp files
-    rm -f ${_archive_files} ${_existing_files} ${_files_to_remove} ${_filtered_files}
+    rm -f ${_archive_files} ${_existing_files} ${_files_to_remove}
 }
 
 trap cleanup EXIT
