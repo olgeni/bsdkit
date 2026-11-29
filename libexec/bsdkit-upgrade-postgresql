@@ -25,8 +25,9 @@ fi
 # ===========================================================================
 
 usage() {
-    echo "Usage: ${SCRIPT_NAME} -s <source version> -t <target version>"
-    exit 0
+    echo "Usage: ${SCRIPT_NAME} -s <source version> -t <target version>" >&2
+    # EX_USAGE
+    exit 64
 }
 
 # The standby's primary_conninfo is the authoritative description of how to
@@ -384,7 +385,7 @@ fetch-package() {
     local _package="$1"
     local _output
 
-    if ! _output=$(pkg fetch -y -o /tmp/ "${_package}" 2>&1); then
+    if ! _output=$(pkg fetch -y -o "${PKG_FETCH_DIR}" "${_package}" 2>&1); then
         [ -n "${_output}" ] && print -r -- "${_output}" >&2
         error "Failed to fetch package ${_package}."
     fi
@@ -395,7 +396,9 @@ extract-package() {
     local _package="$2"
     local _output
 
-    local _files=(/tmp/All/${_package}*(N))
+    # PKG_FETCH_DIR is new for every run, so the only archive for this
+    # package is the one just fetched, not a stale one from an earlier run.
+    local _files=(${PKG_FETCH_DIR}/All/${_package}-[0-9]*(N))
 
     if [ ${#_files} -eq 0 ]; then
         error "No downloaded archive found for package ${_package}."
@@ -437,14 +440,10 @@ zparseopts -F -D -E -K -a _opts -A _opts_args \
     s:=SOURCE_VERSION_OPTION \
     t:=TARGET_VERSION_OPTION
 
-SOURCE_VERSION=${SOURCE_VERSION_OPTION[2]}
-TARGET_VERSION=${TARGET_VERSION_OPTION[2]}
+SOURCE_VERSION=${SOURCE_VERSION_OPTION[2]:-}
+TARGET_VERSION=${TARGET_VERSION_OPTION[2]:-}
 
-if [ -z ${SOURCE_VERSION+x} ]; then
-    usage
-fi
-
-if [ -z ${TARGET_VERSION+x} ]; then
+if [ -z "${SOURCE_VERSION}" ] || [ -z "${TARGET_VERSION}" ]; then
     usage
 fi
 
@@ -457,16 +456,15 @@ message "Upgrading PostgreSQL from ${SOURCE_VERSION} to ${TARGET_VERSION}"
 export POSTGRES_USER=postgres
 export TEMPLATE_DATABASE=template1
 
-export PGPREFIX_SOURCE=/tmp/postgresql${SOURCE_VERSION}-server
-export PGPREFIX_TARGET=/tmp/postgresql${TARGET_VERSION}-server
+# A fresh directory instead of fixed names under /tmp, which anyone could
+# create first. It must stay readable: pg_upgrade runs the extracted
+# binaries as the postgres user.
+WORK_DIR=$(mktemp -d -t ${SCRIPT_NAME})
+chmod 755 ${WORK_DIR}
 
-if [ -e ${PGPREFIX_SOURCE} ]; then
-    rm -r -f ${PGPREFIX_SOURCE}
-fi
-
-if [ -e ${PGPREFIX_TARGET} ]; then
-    rm -r -f ${PGPREFIX_TARGET}
-fi
+export PKG_FETCH_DIR=${WORK_DIR}/packages
+export PGPREFIX_SOURCE=${WORK_DIR}/postgresql${SOURCE_VERSION}-server
+export PGPREFIX_TARGET=${WORK_DIR}/postgresql${TARGET_VERSION}-server
 
 export SOURCE_BINDIR=${PGPREFIX_SOURCE}/usr/local/bin
 export TARGET_BINDIR=${PGPREFIX_TARGET}/usr/local/bin
@@ -572,7 +570,6 @@ message "Starting database"
 service postgresql onestart
 
 message "Removing temporary files"
-rm -r -f ${PGPREFIX_SOURCE}
-rm -r -f ${PGPREFIX_TARGET}
+rm -r -f ${WORK_DIR}
 
 message "Previous data is available in ${SOURCE_PGDATA}."
