@@ -1,7 +1,7 @@
 - name: Retrieve rcvar value for {{ item.service }}
   # rc.subr's "enabled" reads every rc.conf location, including
   # /etc/rc.conf.d/<service>, which sysrc does not.
-  command: service {{ item.service }} enabled
+  command: service {{ item.service }} enabled  # noqa: command-instead-of-module
   register: sysrc_item_enable
   changed_when: false
   failed_when: false
