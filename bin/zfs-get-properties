@@ -11,10 +11,32 @@
 
 set -o errexit -o nounset -o pipefail
 
+if [ $# -ne 1 ]; then
+    echo "usage: ${0##*/} <dataset>" >&2
+    # EX_USAGE
+    exit 64
+fi
+
 SCRIPT_PATH="$(dirname "$(realpath "$0")")"
 
 . "${SCRIPT_PATH}/../lib/zfs.inc.sh"
 
+# `zfs get -H` separates fields with tabs. Values and dataset names
+# may contain spaces or shell metacharacters, so every word of the
+# generated command is single-quoted.
 zfs get -r -s local,received -H all "$1" \
     | filter-properties \
-    | awk '{ print "zfs set " $2 "=\"" $3 "\" " $1 " || :"; }'
+    | awk -F '\t' -v q="'" '
+function quote(s,    r, i) {
+  r = "";
+  while ((i = index(s, q)) > 0) {
+    r = r substr(s, 1, i - 1) q "\\" q q;
+    s = substr(s, i + 1);
+  }
+  return q r s q;
+}
+
+{
+  print "zfs set " quote($2 "=" $3) " " quote($1) " || :";
+}
+'

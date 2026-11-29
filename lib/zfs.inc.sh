@@ -3,9 +3,10 @@
 BSDKIT_ZFS_INCLUDED="yes"
 
 # Drop ZFS read-only properties from `zfs get` output, leaving only
-# settable properties on stdout.
+# settable properties on stdout. Fields are split on tabs, as `zfs get
+# -H` prints them, since values and dataset names may contain spaces.
 filter-properties() {
-    awk '
+    awk -F '\t' '
 BEGIN {
   read_only["available"] = 1;
   read_only["casesensitivity"] = 1;
