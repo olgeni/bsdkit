@@ -103,3 +103,27 @@ print-set-received() {
 }
 '
 }
+
+# Undo a failed move of a directory onto a new dataset: destroy the
+# dataset if it was created and move <directory>.orig back. Used by the
+# bsdkit-zfs-migrate-* scripts.
+restore-directory() {
+    local _pool=$1
+    local _directory=$2
+
+    if zfs list -H -o name ${_pool}${_directory} > /dev/null 2>&1; then
+        zfs destroy -r ${_pool}${_directory} || return 1
+    fi
+
+    if [ ! -e ${_directory}.orig ]; then
+        return 0
+    fi
+
+    # Only an empty mount point directory may be in the way; mv would
+    # otherwise move .orig into it.
+    if [ -d ${_directory} ]; then
+        rmdir ${_directory} || return 1
+    fi
+
+    mv ${_directory}.orig ${_directory}
+}

@@ -8,12 +8,36 @@ SCRIPT_NAME="$(basename $0)"
 source ${SCRIPT_PATH}/../lib/system.inc.sh
 source ${SCRIPT_PATH}/../lib/colors.inc.sh
 source ${SCRIPT_PATH}/../lib/is-yes.inc.sh
+source ${SCRIPT_PATH}/../lib/zfs.inc.sh
 
 if [ "$(uname -s)" != "FreeBSD" ]; then
     error "Must be executed on FreeBSD."
 fi
 
 BSDKIT_PATH="$(realpath ${SCRIPT_PATH}/../)"
+
+migrate() {
+    local _pool=$1
+    local _mysql_directory=$2
+
+    message "Moving MySQL directory to \"${_mysql_directory}.orig\"."
+    mv ${_mysql_directory} ${_mysql_directory}.orig
+
+    # Properties will be set by Ansible. __zfs-compression lives in the
+    # bsdkit script and is not visible here, so use its default directly.
+    message "Creating new MySQL dataset."
+    zfs create \
+        -o compression=${ZFS_COMPRESSION_ALGORITHM:-zstd} \
+        -o atime=off \
+        -o redundant_metadata=most \
+        ${_pool}${_mysql_directory}
+
+    message "Setting permissions on \"${_mysql_directory}\"."
+    install -o mysql -g mysql -m 755 -d ${_mysql_directory}
+
+    message "Copying MySQL data."
+    (cd ${_mysql_directory}.orig && find . | cpio -p -d -u -v ${_mysql_directory})
+}
 
 main() {
     if is-jailed; then
@@ -36,6 +60,11 @@ main() {
         return 1
     fi
 
+    if [ ! -d ${_mysql_directory} ]; then
+        message "MySQL directory not found: \"${_mysql_directory}\"."
+        return 1
+    fi
+
     local _running=NO
 
     if service mysql-server status > /dev/null 2>&1; then
@@ -48,24 +77,19 @@ main() {
         service mysql-server stop
     fi
 
-    message "Moving MySQL directory to \"${_mysql_directory}.orig\"."
-    mv ${_mysql_directory} ${_mysql_directory}.orig
+    # errreturn makes migrate return at its first failing step; put the
+    # data back and restart the server instead of leaving it down.
+    if ! migrate "${_pool}" "${_mysql_directory}"; then
+        warning "Migration failed, restoring \"${_mysql_directory}\"."
+        restore-directory "${_pool}" "${_mysql_directory}" || true
 
-    # Properties will be set by Ansible.
-    message "Creating new MySQL dataset."
-    zfs create \
-        -o compression=$(__zfs-compression) \
-        -o atime=off \
-        -o redundant_metadata=most \
-        ${_pool}${_mysql_directory}
+        if is-yes ${_running}; then
+            message "Starting MySQL."
+            service mysql-server start || true
+        fi
 
-    message "Setting permissions on \"${_mysql_directory}\"."
-    install -o mysql -g mysql -m 755 -d ${_mysql_directory}
-
-    message "Copying MySQL data."
-    pushd ${_mysql_directory}.orig
-    find . | cpio -p -d -u -v ${_mysql_directory}
-    popd
+        return 1
+    fi
 
     message "Removing \"${_mysql_directory}.orig\"."
     rm -r -f ${_mysql_directory}.orig

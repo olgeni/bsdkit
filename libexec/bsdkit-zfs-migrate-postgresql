@@ -8,12 +8,30 @@ SCRIPT_NAME="$(basename $0)"
 source ${SCRIPT_PATH}/../lib/system.inc.sh
 source ${SCRIPT_PATH}/../lib/colors.inc.sh
 source ${SCRIPT_PATH}/../lib/is-yes.inc.sh
+source ${SCRIPT_PATH}/../lib/zfs.inc.sh
 
 if [ "$(uname -s)" != "FreeBSD" ]; then
     error "Must be executed on FreeBSD."
 fi
 
 BSDKIT_PATH="$(realpath ${SCRIPT_PATH}/../)"
+
+migrate() {
+    local _pool=$1
+    local _postgres_directory=$2
+
+    # Move the data aside before creating the dataset: a new dataset that
+    # mounts itself on the directory would hide the data and make the
+    # directory impossible to move.
+    message "Moving PostgreSQL data..."
+    mv ${_postgres_directory} ${_postgres_directory}.orig
+
+    message "Creating PostgreSQL dataset..."
+    zfs create -o mountpoint=${_postgres_directory} ${_pool}${_postgres_directory}
+
+    message "Copying PostgreSQL data..."
+    cp -a ${_postgres_directory}.orig/. ${_postgres_directory}/
+}
 
 main() {
     if is-jailed; then
@@ -48,15 +66,14 @@ main() {
 
     service postgresql stop
 
-    message "Creating PostgreSQL dataset..."
-    zfs create ${_pool}${_postgres_directory}
-
-    message "Moving PostgreSQL data..."
-    mv ${_postgres_directory} ${_postgres_directory}.orig
-    zfs set mountpoint=${_postgres_directory} ${_pool}${_postgres_directory}
-
-    message "Copying PostgreSQL data..."
-    cp -a ${_postgres_directory}.orig/. ${_postgres_directory}/
+    # errreturn makes migrate return at its first failing step; put the
+    # data back and restart the server instead of leaving it down.
+    if ! migrate "${_pool}" "${_postgres_directory}"; then
+        warning "Migration failed, restoring \"${_postgres_directory}\"."
+        restore-directory "${_pool}" "${_postgres_directory}" || true
+        service postgresql start || true
+        return 1
+    fi
 
     message "Starting PostgreSQL service..."
     service postgresql start
