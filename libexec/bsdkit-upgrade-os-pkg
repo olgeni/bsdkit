@@ -44,6 +44,8 @@ _mount_root=""
 _mountpoint_list=()
 
 cleanup() {
+    # Every step is guarded: under errreturn the first failure would end
+    # cleanup before the incomplete boot environment is destroyed.
     if [ -n "${_fetch_repo_dir}" ]; then
         rm -r -f ${_fetch_repo_dir}
     fi
@@ -51,13 +53,13 @@ cleanup() {
     if [ -n "${_mount_root}" ]; then
         for ((i=${#_mountpoint_list[@]}; i>=1; i--)); do
             if ${BSDKIT_PATH}/bsdkit is-mount-point ${_mount_root}${_mountpoint_list[i]}; then
-                umount -f ${_mount_root}${_mountpoint_list[i]}
+                umount -f ${_mount_root}${_mountpoint_list[i]} || true
             fi
         done
 
         if is-yes ${_devfs_mounted}; then
             if ${BSDKIT_PATH}/bsdkit is-mount-point ${_mount_root}/dev; then
-                umount -f ${_mount_root}/dev
+                umount -f ${_mount_root}/dev || true
             fi
 
             _devfs_mounted="no"
@@ -215,7 +217,7 @@ message "Target release is ${BSDKIT_VERSION}"
 # ---------------------------------------------------------------------------
 
 if is-yes ${BOOTENV_ENABLE}; then
-    if mount | cut -w -f 3 | fgrep -q "${BOOTENV_MOUNT}"; then
+    if is-mounted-under "${BOOTENV_MOUNT}"; then
         error "mount point '${BOOTENV_MOUNT}' already in use"
     fi
 
@@ -252,11 +254,11 @@ fi
 if [ -n "${DESTDIR}" ]; then
     _mount_root=${DESTDIR}
 
-    if mount | cut -w -f 3 | fgrep -q "/usr/src"; then
+    if is-mounted /usr/src; then
         _mountpoint_list+=("/usr/src")
     fi
 
-    if mount | cut -w -f 3 | fgrep -q "/usr/ports"; then
+    if is-mounted /usr/ports; then
         _mountpoint_list+=("/usr/ports")
     fi
 
@@ -364,7 +366,12 @@ if is-yes ${FETCH_ONLY}; then
 fi
 
 if ! is-yes ${FORCE_UPGRADE}; then
-    if ${_pkg[@]} upgrade -n -r FreeBSD-base 2>&1 | fgrep -q "Your packages are up to date"; then
+    # Capture the output first: fgrep -q at the end of the pipeline could
+    # kill pkg with SIGPIPE, which pipefail turns into "updates available".
+    # pkg upgrade -n exits 1 when there is something to upgrade.
+    _pkg_output=$(${_pkg[@]} upgrade -n -r FreeBSD-base 2>&1) || true
+
+    if [[ "${_pkg_output}" == *"Your packages are up to date"* ]]; then
         message "No updates available for ${BSDKIT_VERSION}"
         _bootenv_unused="yes"
         exit 0
