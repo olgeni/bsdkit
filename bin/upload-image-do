@@ -236,16 +236,14 @@ if [[ "${ALREADY_UPLOADED}" != "true" ]]; then
         fi
     fi
 
-    # Decompress if needed
-    if [[ "${REMOTE_FILENAME}" == *.xz || "${REMOTE_FILENAME}" == *.bz2 || "${REMOTE_FILENAME}" == *.gz ]]; then
+    # Decompress if needed; a bzip2 image is uploaded as it is
+    if [[ "${REMOTE_FILENAME}" == *.xz || "${REMOTE_FILENAME}" == *.gz ]]; then
         if [[ "${DRY_RUN}" == "true" ]]; then
             echo "[DRY-RUN] Would decompress: ${WORK_COMPRESSED}" >&2
         else
             echo "Decompressing ${REMOTE_FILENAME}..." >&2
             if [[ "${REMOTE_FILENAME}" == *.xz ]]; then
                 xz -d "${WORK_COMPRESSED}"
-            elif [[ "${REMOTE_FILENAME}" == *.bz2 ]]; then
-                bzip2 -d "${WORK_COMPRESSED}"
             else
                 gzip -d "${WORK_COMPRESSED}"
             fi
