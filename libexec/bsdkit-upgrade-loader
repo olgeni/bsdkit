@@ -114,7 +114,7 @@ update-loader() {
     fi
 
     local _efi_partitions _freebsd_boot_partitions _freebsd_zfs_partitions
-    local _index _last_sector_offset
+    local _index _last_sector_offset _sector_size
 
     for _disk in ${(s/ /)_disks}; do
         case "${_disk}" in
@@ -127,7 +127,7 @@ update-loader() {
         _freebsd_zfs_partitions=$(gpart show -p "${_disk}" 2>/dev/null | grep -w freebsd-zfs | awk '{ print $3 }' || :)
 
         if [ -n "${_freebsd_boot_partitions}" ]; then
-            for _partition in ${(s/ /)_freebsd_boot_partitions}; do
+            for _partition in ${(f)_freebsd_boot_partitions}; do
                 message "Checking freebsd-boot partition ${_partition}"
                 _index=$(echo ${_partition} | sed -E 's/.*p([0-9]+)$/\1/')
 
@@ -137,10 +137,14 @@ update-loader() {
 
                 if [ -n "${_freebsd_zfs_partitions}" ]; then
                     if [ ${_has_software_raid} -eq 1 ]; then
-                        # Save the last sector which contains RAID config
-                        _last_sector_offset=$(expr $(sudo diskinfo /dev/${_disk} | awk '{ print $4 }') - 1)
+                        # Save the last sector which contains RAID config.
+                        # diskinfo prints the sector size and the size in
+                        # sectors; dd must use the same unit, which is not
+                        # 512 bytes on a 4Kn disk.
+                        _sector_size=$(diskinfo /dev/${_disk} | awk '{ print $2 }')
+                        _last_sector_offset=$(( $(diskinfo /dev/${_disk} | awk '{ print $4 }') - 1 ))
                         message "Saving boot sector for ${_disk}"
-                        dd if=/dev/${_disk} of=sector-${_disk}.bin iseek=${_last_sector_offset}
+                        dd if=/dev/${_disk} of=sector-${_disk}.bin bs=${_sector_size} count=1 iseek=${_last_sector_offset}
 
                         message "Recovering partition table for ${_disk}"
                         gpart recover ${_disk}
@@ -151,7 +155,7 @@ update-loader() {
 
                     if [ ${_has_software_raid} -eq 1 ]; then
                         message "Restoring boot sector for ${_disk}"
-                        dd if=sector-${_disk}.bin of=/dev/${_disk} oseek=${_last_sector_offset}
+                        dd if=sector-${_disk}.bin of=/dev/${_disk} bs=${_sector_size} count=1 oseek=${_last_sector_offset}
                         rm -f sector-${_disk}.bin
                     fi
                 else
@@ -162,7 +166,7 @@ update-loader() {
         fi
 
         if [ -n "${_efi_partitions}" ]; then
-            for _partition in ${(s/ /)_efi_partitions}; do
+            for _partition in ${(f)_efi_partitions}; do
                 message "Checking EFI partition ${_partition}"
 
                 umount -f "/dev/${_partition}" >/dev/null 2>&1 || :
