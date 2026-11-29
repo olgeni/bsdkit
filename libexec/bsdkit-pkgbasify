@@ -1201,6 +1201,7 @@ purge-orphans() {
     local _reason
     local _answer
     local _all=${ASSUME_YES}
+    local _failed="no"
     local -a _list
     _list=( ${(f)"$(ordered-orphans)"} )
 
@@ -1223,7 +1224,11 @@ purge-orphans() {
 
             case ${_answer} in
                 [Yy]|[Yy][Ee][Ss])
-                    retire-orphan ${_file} || return 1
+                    if ! retire-orphan ${_file}; then
+                        _failed="yes"
+                        break
+                    fi
+
                     continue
                     ;;
                 [Aa])
@@ -1242,11 +1247,19 @@ purge-orphans() {
         if [ -n "${_reason}" ]; then
             keep-orphan ${_file} "${_reason}"
         else
-            retire-orphan ${_file} || return 1
+            if ! retire-orphan ${_file}; then
+                _failed="yes"
+                break
+            fi
         fi
     done
 
-    finish-orphans
+    # Also after a failure: what was moved needs kldxref and its summary.
+    finish-orphans || return 1
+
+    if is-yes ${_failed}; then
+        return 1
+    fi
 }
 
 if is-yes ${CHECK_ONLY}; then
@@ -2647,6 +2660,7 @@ move-orphans() {
 
     local _file
     local _reason
+    local _failed="no"
 
     load-orphan-context || return 1
 
@@ -2654,11 +2668,19 @@ move-orphans() {
         if _reason=$(orphan-keep-reason ${_file}); then
             keep-orphan ${_file} "${_reason}"
         else
-            retire-orphan ${_file} || return 1
+            if ! retire-orphan ${_file}; then
+                _failed="yes"
+                break
+            fi
         fi
     done
 
-    finish-orphans
+    # Also after a failure: what was moved needs kldxref and its summary.
+    finish-orphans || return 1
+
+    if is-yes ${_failed}; then
+        return 1
+    fi
 }
 
 if [ ${#_failures[@]} -eq 0 ] && [ -s ${_report_dir}/orphans.txt ]; then
