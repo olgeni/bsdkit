@@ -36,7 +36,10 @@ usage() {
 #   phpXY-<name>   extension / tool prefix (php84-curl, php84-composer)
 #   <name>-phpXY   suffix form             (arcanist-php84, wp-cli-php84)
 detect_source_versions() {
-    pkg query %n 2>/dev/null | grep -oE '^php[0-9]+|-php[0-9]+$' | grep -oE '[0-9]+' | sort -u
+    # grep finds nothing when PHP is not installed; under pipefail that
+    # would fail the caller's command substitution and end the script
+    # before its "No PHP packages installed" message.
+    { pkg query %n 2>/dev/null || :; } | { grep -oE '^php[0-9]+|-php[0-9]+$' || :; } | grep -oE '[0-9]+' | sort -u || :
 }
 
 # zparseopts flags:
