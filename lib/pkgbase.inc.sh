@@ -264,7 +264,7 @@ point-pkgbase-repo() {
     shift 4
 
     local -a _stock
-    _stock=( ${(f)"$("$@" -o REPOS_DIR=/etc/pkg/ -vv 2> /dev/null | pkgbase-repo-fields)"} ) || _stock=()
+    _stock=( "${(@f)$("$@" -o REPOS_DIR=/etc/pkg/ -vv 2> /dev/null | pkgbase-repo-fields)}" ) || _stock=()
 
     if [ ${#_stock[@]} -ge 2 ] && [ "${_stock[1]}" = "${_url}" ] && [ "${_stock[2]}" = "${_fingerprints}" ]; then
         set-pkgbase-repo-url "${_file}" "" ${_major}

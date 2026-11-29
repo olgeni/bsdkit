@@ -1058,8 +1058,8 @@ check-repo() {
     local _file=${_target}${BSDKIT_PKGBASE_REPO_FILE}
     local -a _merged _stock
 
-    _merged=( ${(f)"$(${_tpkg[@]} -vv 2> /dev/null | pkgbase-repo-fields)"} ) || _merged=()
-    _stock=( ${(f)"$(${_tpkg[@]} -o REPOS_DIR=/etc/pkg/ -vv 2> /dev/null | pkgbase-repo-fields)"} ) || _stock=()
+    _merged=( "${(@f)$(${_tpkg[@]} -vv 2> /dev/null | pkgbase-repo-fields)}" ) || _merged=()
+    _stock=( "${(@f)$(${_tpkg[@]} -o REPOS_DIR=/etc/pkg/ -vv 2> /dev/null | pkgbase-repo-fields)}" ) || _stock=()
 
     if [ ${#_merged[@]} -ge 3 ] && [ "${_merged[3]}" = "yes" ]; then
         # Enabled. A block that pins the very url and keys the stock file
@@ -1125,7 +1125,7 @@ check-repo() {
 
     point-pkgbase-repo ${_file} ${REPO_URL} ${_major} /usr/share/keys/pkgbase-${_major} ${_tpkg[@]}
 
-    _merged=( ${(f)"$(${_tpkg[@]} -vv 2> /dev/null | pkgbase-repo-fields)"} ) || _merged=()
+    _merged=( "${(@f)$(${_tpkg[@]} -vv 2> /dev/null | pkgbase-repo-fields)}" ) || _merged=()
 
     if [ ${#_merged[@]} -ge 3 ] && [ "${_merged[3]}" = "yes" ]; then
         message "Enabled ${REPO_NAME} in ${BSDKIT_PKGBASE_REPO_FILE} (${_merged[1]})"
