@@ -10,15 +10,23 @@
 set -e -u
 
 if ! command -v fzf > /dev/null 2>&1; then
-    error "required command missing (fzf)"
+    echo "${0##*/}: required command missing (fzf)" >&2
     # EX_UNAVAILABLE
     exit 69
 fi
+
+_f1=
+trap 'rm -f ${_f1}' EXIT
 
 _f1=$(mktemp /tmp/XXXXXX)
 
 pkg query -e "%?r == 0" "%o" | sort -u > ${_f1}
 
-eval pkg delete $(cat ${_f1} | fzf --multi --height=50%)
+# fzf exits non-zero on Esc or when nothing matches.
+_selection=$(fzf --multi --height=50% < ${_f1}) || exit 0
 
-rm -f ${_f1}
+if [ -z "${_selection}" ]; then
+    exit 0
+fi
+
+pkg delete ${_selection}
