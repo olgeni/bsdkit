@@ -56,3 +56,50 @@ BEGIN {
 }
 '
 }
+
+# An awk function that single-quotes a word for sh, so generated `zfs`
+# commands survive values and dataset names with spaces, quotes or
+# other shell metacharacters. Prepend it to an awk program that runs
+# with -v q="'".
+ZFS_AWK_QUOTE='
+function quote(s,    r, i) {
+  r = "";
+  while ((i = index(s, q)) > 0) {
+    r = r substr(s, 1, i - 1) q "\\" q q;
+    s = substr(s, i + 1);
+  }
+  return q r s q;
+}
+'
+
+# Read filtered `zfs get -H` output and print a `zfs inherit -S` command
+# for each property, reverting it to its received value.
+print-inherit-received() {
+    awk -F '\t' -v q="'" "${ZFS_AWK_QUOTE}"'
+{
+  print "zfs inherit -S " quote($2) " " quote($1);
+}
+'
+}
+
+# Read filtered `zfs get -s received -H` output and print a `zfs set`
+# command for each property, making the received value local. A
+# mountpoint loses the /altroot prefix of a pool imported with -R
+# /altroot.
+print-set-received() {
+    awk -F '\t' -v q="'" "${ZFS_AWK_QUOTE}"'
+{
+  value = $3;
+
+  if ($2 == "mountpoint") {
+    if (value == "/altroot") {
+      value = "/";
+    } else if (index(value, "/altroot/") == 1) {
+      value = substr(value, length("/altroot") + 1);
+    }
+  }
+
+  print "zfs set " quote($2 "=" value) " " quote($1);
+}
+'
+}

@@ -2,21 +2,21 @@
 
 setopt errreturn nounset pipefail
 
-SCRIPT_PATH="$(dirname $(realpath $0))"
-SCRIPT_NAME="$(basename $0)"
+SCRIPT_PATH="$(dirname "$(realpath "$0")")"
+SCRIPT_NAME="$(basename "$0")"
 
-source ${SCRIPT_PATH}/../lib/system.inc.sh
-source ${SCRIPT_PATH}/../lib/colors.inc.sh
-source ${SCRIPT_PATH}/../lib/hr-to-bytes.inc.sh
-source ${SCRIPT_PATH}/../lib/is-yes.inc.sh
-source ${SCRIPT_PATH}/../lib/yaml.inc.sh
-source ${SCRIPT_PATH}/../lib/zfs.inc.sh
+source "${SCRIPT_PATH}"/../lib/system.inc.sh
+source "${SCRIPT_PATH}"/../lib/colors.inc.sh
+source "${SCRIPT_PATH}"/../lib/hr-to-bytes.inc.sh
+source "${SCRIPT_PATH}"/../lib/is-yes.inc.sh
+source "${SCRIPT_PATH}"/../lib/yaml.inc.sh
+source "${SCRIPT_PATH}"/../lib/zfs.inc.sh
 
 if [ "$(uname -s)" != "FreeBSD" ]; then
     error "Must be executed on FreeBSD."
 fi
 
-BSDKIT_PATH="$(realpath ${SCRIPT_PATH}/../)"
+BSDKIT_PATH="$(realpath "${SCRIPT_PATH}"/../)"
 
 if [ -x /usr/local/bin/vim ]; then
     export EDITOR=/usr/local/bin/vim
@@ -59,43 +59,26 @@ rewrite-filesystem() {
     zfs destroy -r -f "${_source_filesystem}"
     zfs rename "${_target_filesystem}" "${_source_filesystem}"
 
-    local _filesystem
-
-    for _filesystem in $(zfs list -H -o name -t filesystem -r "${_source_filesystem}"); do
-        # BD584E0F-28D6-4409-956D-F9B1468C2DD9
-        zfs get -H all "${_filesystem}" |
-            filter-properties |
-            cut -s -f 2 |
-            sort |
-            uniq |
-            xargs -n1 -J % echo zfs inherit -S % "${_filesystem}" |
-            sh -x
-    done
+    # BD584E0F-28D6-4409-956D-F9B1468C2DD9
+    zfs get -H -r -t filesystem all "${_source_filesystem}" |
+        filter-properties |
+        print-inherit-received |
+        sh -x
 
     # 8E95F488-BE4B-48F6-9FEE-C58CBBFD25BC
     zfs get -s received -H -r all "${_source_filesystem}" |
         filter-properties |
-        awk '
-$2 != "mountpoint" {
-  print "zfs set " $2 "=" $3 " " $1;
-}
+        print-set-received |
+        sh -x
 
-$2 == "mountpoint" {
-  gsub("/altroot", "", $3);
+    local _filesystem _canmount
 
-  if ($3 == "") {
-    $3 = "/";
-  }
-
-  print "zfs set " $2 "=" $3 " " $1
-}
-' | sh -x
-
-    for _filesystem in $(zfs list -H -o name -r "${_source_filesystem}"); do
-        if [ "$(zfs get -H -o value canmount "${_filesystem}")" = "on" ]; then
-            zfs mount "${_filesystem}"
-        fi
-    done
+    zfs list -H -o name,canmount -r "${_source_filesystem}" |
+        while IFS=$'\t' read -r _filesystem _canmount; do
+            if [ "${_canmount}" = "on" ]; then
+                zfs mount "${_filesystem}"
+            fi
+        done
 }
 
 rewrite-filesystem "$@"
