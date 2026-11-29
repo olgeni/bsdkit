@@ -12,6 +12,18 @@
       - textproc/yq
     state: absent
 
+# The nox11 flavor installs the same files as misc/mc, so it has to go
+# before misc/mc can be installed.
+- name: Remove mc-nox11 (common)
+  community.general.pkgng:
+    name: mc-nox11
+    state: absent
+
+- name: Install misc/mc in place of mc-nox11 (common)
+  community.general.pkgng:
+    name: misc/mc
+    state: present
+
 # b7ee386b-491d-11f1-b886-4c526214c986
 - name: Define list of base packages (common)
   set_fact:
