@@ -46,30 +46,26 @@ export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/bin:/usr/local/sbin
 _mountpoint_list=()
 
 cleanup() {
+    # Every step is guarded: under errreturn the first failure would end
+    # cleanup and leave the rest of the boot environment mounted.
     if is-yes ${BOOTENV_ENABLE}; then
         for ((i=${#_mountpoint_list[@]}; i>=1; i--)); do
-            if ${BSDKIT_PATH}/bsdkit is-mount-point ${BOOTENV_MOUNT}${_mountpoint_list[i]}; then
-                umount -f ${BOOTENV_MOUNT}${_mountpoint_list[i]}
+            if is-mount-point ${BOOTENV_MOUNT}${_mountpoint_list[i]}; then
+                umount -f ${BOOTENV_MOUNT}${_mountpoint_list[i]} || true
             fi
         done
 
-        if mount | cut -w -f 3 | fgrep -q "${BOOTENV_MOUNT}/dev"; then
-            if ${BSDKIT_PATH}/bsdkit is-mount-point ${BOOTENV_MOUNT}/dev; then
-                umount -f ${BOOTENV_MOUNT}/dev
-            fi
+        if is-mount-point ${BOOTENV_MOUNT}/dev; then
+            umount -f ${BOOTENV_MOUNT}/dev || true
         fi
 
-        if mount | cut -w -f 3 | fgrep -q "${BOOTENV_MOUNT}"; then
-            if ${BSDKIT_PATH}/bsdkit is-mount-point ${BOOTENV_MOUNT}; then
-                bectl umount -f ${BOOTENV_NAME}
-            fi
+        if is-mount-point ${BOOTENV_MOUNT}; then
+            bectl umount -f ${BOOTENV_NAME} || true
         fi
     else
         if [ -z "${DESTDIR}" ]; then
-            if ! mount | cut -w -f 3 | fgrep -q "/proc"; then
-                if is-yes ${_proc_mounted}; then
-                    mount /proc
-                fi
+            if ! is-mounted /proc && is-yes ${_proc_mounted}; then
+                mount /proc || true
             fi
         fi
     fi
@@ -93,7 +89,15 @@ cleanup-old-src-files() {
 
     # List files in the archive (relative paths from usr/src)
     # The archive contains paths like usr/src/sys/... so we need to strip the prefix
-    tar -tf "${_archive}" | grep '^usr/src/' | sed 's|^usr/src/||' | grep -v '/$' | grep -v '^$' | sort > ${_archive_files}
+    # An empty list would mark the whole tree obsolete, so accept both
+    # usr/src/... and ./usr/src/... entries.
+    tar -tf "${_archive}" | sed -n 's|^\(\./\)\{0,1\}usr/src/||p' | grep -v '/$' | grep -v '^$' | sort > ${_archive_files}
+
+    if [ ! -s ${_archive_files} ]; then
+        warning "No usr/src files listed in ${_archive}, not removing anything"
+        rm -f ${_archive_files} ${_existing_files} ${_files_to_remove}
+        return 0
+    fi
 
     # List existing files in src directory (relative to /usr/src)
     (cd "${_srcdir}" && find . -type f | sed 's|^\./||' | grep -v '^$' | sort) > ${_existing_files}
@@ -109,7 +113,9 @@ cleanup-old-src-files() {
     local _count=0
     if [ -s ${_filtered_files} ]; then
         _count=$(wc -l < ${_filtered_files} | awk '{print $1}')
-        (cd "${_srcdir}" && xargs -n 100 rm -f < ${_filtered_files})
+        # NUL-separate the names: xargs would split them on blanks and
+        # choke on quotes.
+        (cd "${_srcdir}" && tr '\n' '\0' < ${_filtered_files} | xargs -0 -n 100 rm -f)
     fi
 
     rm -f ${_filtered_files}
@@ -135,7 +141,7 @@ trap cleanup EXIT
 #     fi
 # fi
 
-if mount | cut -w -f 3 | fgrep -q "/proc"; then
+if is-mounted /proc; then
     _proc_mounted="yes"
 fi
 
@@ -346,9 +352,16 @@ cat MANIFEST | while read _filename _sha256 _size _package _desc _enable; do
         _sha256_local="0"
     fi
 
+    _fetch_attempts=0
+
     while [ "${_sha256}" != "${_sha256_local}" ]; do
+        if [ ${_fetch_attempts} -ge 3 ]; then
+            error "Checksum of ${_filename} does not match MANIFEST after ${_fetch_attempts} downloads"
+        fi
+
         fetch ${_release}/${_filename}
         _sha256_local=$(sha256 -q "${_filename}")
+        _fetch_attempts=$((_fetch_attempts + 1))
     done
 done
 
@@ -389,18 +402,18 @@ if [ -n "${DESTDIR}" ]; then
 fi
 
 if is-yes ${BOOTENV_ENABLE}; then
-    if mount | cut -w -f 3 | fgrep -q "${BOOTENV_MOUNT}"; then
+    if is-mounted-under "${BOOTENV_MOUNT}"; then
         error "mount point '${BOOTENV_MOUNT}' already in use"
     fi
 
     bectl create ${BOOTENV_NAME}
     bectl mount ${BOOTENV_NAME} ${BOOTENV_MOUNT} > /dev/null 2>&1
 
-    if mount | cut -w -f 3 | fgrep -q "/usr/src"; then
+    if is-mounted /usr/src; then
         _mountpoint_list+=("/usr/src")
     fi
 
-    if mount | cut -w -f 3 | fgrep -q "/usr/ports"; then
+    if is-mounted /usr/ports; then
         _mountpoint_list+=("/usr/ports")
     fi
 
@@ -409,7 +422,7 @@ if is-yes ${BOOTENV_ENABLE}; then
     # point that is not a directory in this namespace.
     _skipped_count=0
 
-    mount -p | awk '$2 ~ "^/var(/|$)" { print $2 }' | while read _mountpoint; do
+    mount -p | awk '$2 ~ "^/var(/|$)" { print $2 }' | while IFS= read -r _mountpoint; do
         if [ ! -d ${_mountpoint} ]; then
             _skipped_count=$((_skipped_count + 1))
             continue
@@ -454,16 +467,16 @@ if [ ! -d ${DESTDIR}/etc/rc.d ]; then
     error "missing ${DESTDIR}/etc/rc.d"
 fi
 
-find \
-    ${DESTDIR}/bin \
-    ${DESTDIR}/lib \
-    ${DESTDIR}/libexec \
-    ${DESTDIR}/sbin \
-    ${DESTDIR}/usr/bin \
-    ${DESTDIR}/usr/lib \
-    ${DESTDIR}/usr/lib32 \
-    -flags -schg \
-    -exec chflags noschg {} \;
+# find fails on a missing directory, and usr/lib32 is optional.
+_schg_directory_list=()
+
+for _directory in bin lib libexec sbin usr/bin usr/lib usr/lib32; do
+    if [ -d ${DESTDIR}/${_directory} ]; then
+        _schg_directory_list+=(${DESTDIR}/${_directory})
+    fi
+done
+
+find ${_schg_directory_list[@]} -flags -schg -exec chflags noschg {} \;
 
 if [ -f ${_distdir}/etcupdate.tar.bz2 ]; then
     etcupdate -F -p -D ${DESTDIR}/ -t ${_distdir}/etcupdate.tar.bz2
@@ -568,7 +581,19 @@ cat MANIFEST | while read _filename _sha256 _size _package _desc _enable; do
                 # Sample error: "/usr/src/sys/contrib/openzfs/cmd/zvol_wait: Could not unlink"
                 local _target
 
-                grep "Could not unlink" ${_stderr_log} | awk -F ": " '{print $1}' | while read -r _target; do
+                # bsdtar may prefix its messages with "tar: ". A name that
+                # is empty, "." or climbs with ".." would make this remove
+                # ${DESTDIR}/ itself or something outside it, so skip it.
+                sed -n -e 's/^tar: //' -e 's/: Could not unlink.*$//p' ${_stderr_log} | while IFS= read -r _target; do
+                    _target=${_target#/}
+                    _target=${_target#./}
+
+                    case "${_target}" in
+                        "" | . | */ | *..*)
+                            continue
+                            ;;
+                    esac
+
                     warning "Removing ${_target} due to 'Could not unlink' error"
                     rm -r -f ${DESTDIR}/${_target}
                 done

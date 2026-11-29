@@ -68,6 +68,16 @@ is-mounted() {
     mount -p | awk -v d="${_directory:-/}" '$2 == d { found = 1 } END { exit !found }'
 }
 
+is-mounted-under() {
+    # Return 0 if anything is mounted at the given path or below it
+    local _directory="${1%/}"
+
+    mount -p | awk -v d="${_directory:-/}" '
+$2 == d || index($2, d "/") == 1 { found = 1 }
+END { exit !found }
+'
+}
+
 nullfs-mount() {
     local _src=$1
     local _dst=$2
