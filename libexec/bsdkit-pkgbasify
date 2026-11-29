@@ -846,15 +846,33 @@ orphan-keep-reason() {
     if [ -L ${_target}${_file} ] && [[ ${_file} != /boot/kernel/* ]]; then
         _link=$(readlink ${_target}${_file}) || return 1
 
-        if [[ ${_link} == /* ]]; then
-            _link=${_target}${_link}
-        else
-            _link=${_target}${_file:h}/${_link}
+        if [[ ${_link} != /* ]]; then
+            _link=${_file:h}/${_link}
         fi
 
-        if [ -e ${_link} ] || [ -L ${_link} ]; then
+        if [ -e ${_target}${_link} ] || [ -L ${_target}${_link} ]; then
             echo "symlink to an existing file"
             return 0
+        fi
+
+        # In a boot environment the clone does not hold the separate
+        # datasets (/usr/local, /var, ...): a link into one of them is
+        # judged on the host's, the one the clone will use. The base
+        # directories themselves are the clone's own, and the host's copy
+        # of a file there says nothing.
+        if [ "${_mode}" = "be" ]; then
+            _link=${_link:a}
+
+            for _dir in ${ORPHAN_DIRS[@]}; do
+                if [[ ${_link} == ${_dir}/* ]]; then
+                    return 1
+                fi
+            done
+
+            if [ -e ${_link} ] || [ -L ${_link} ]; then
+                echo "symlink to an existing file"
+                return 0
+            fi
         fi
 
         return 1
