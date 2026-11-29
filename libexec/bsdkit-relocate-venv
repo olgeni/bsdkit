@@ -65,7 +65,7 @@ COUNT=0
 
 for file in "$BIN_DIR"/*; do
     [[ -f "$file" ]] || continue
-    if grep -q "$OLD_VENV" "$file" 2>/dev/null; then
+    if grep -q -F -- "$OLD_VENV" "$file" 2>/dev/null; then
         (( ++COUNT ))
     fi
 done
@@ -77,12 +77,17 @@ fi
 
 message "Found $COUNT files to update"
 
+# The paths are literal text: escape what sed would read as regex
+# metacharacters in the pattern, and & \ | in the replacement.
+OLD_VENV_RE=$(printf '%s' "$OLD_VENV" | sed 's/[]\\.*^$[|]/\\&/g')
+VENV_DIR_REPLACEMENT=$(printf '%s' "$VENV_DIR" | sed 's/[\\&|]/\\&/g')
+
 # Fix all files in bin/
 for file in "$BIN_DIR"/*; do
     [[ -f "$file" ]] || continue
 
-    if grep -q "$OLD_VENV" "$file" 2>/dev/null; then
-        sed -i '' "s|${OLD_VENV}|${VENV_DIR}|g" "$file"
+    if grep -q -F -- "$OLD_VENV" "$file" 2>/dev/null; then
+        sed -i '' "s|${OLD_VENV_RE}|${VENV_DIR_REPLACEMENT}|g" "$file"
         message "  Fixed: $(basename "$file")"
     fi
 done
