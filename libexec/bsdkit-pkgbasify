@@ -123,7 +123,7 @@ split-list() {
         _item=${_item// /}
 
         if [ -n "${_item}" ]; then
-            echo ${_item}
+            print -r -- "${_item}"
         fi
     done
 }
@@ -605,7 +605,7 @@ kernel-ident() {
         _ident=$(sysctl -n kern.ident)
     fi
 
-    echo ${_ident}
+    print -r -- "${_ident}"
 }
 
 # ---------------------------------------------------------------------------
@@ -624,8 +624,8 @@ list-lines() {
         cat ${_file}
     else
         head -n 20 ${_file}
-    fi | while read -r _line; do
-        ${_print} "    ${_line}"
+    fi | while IFS= read -r _line; do
+        ${_print} "    ${_line//\\/\\\\}"
     done
 
     if ! is-yes ${VERBOSE} && [ ${_count} -gt 20 ]; then
@@ -637,9 +637,9 @@ check-missing() {
     # Every file in files.txt must be on disk.
     local _file
 
-    while read -r _file; do
+    while IFS= read -r _file; do
         if [ ! -e "${_target}${_file}" ] && [ ! -L "${_target}${_file}" ]; then
-            echo ${_file}
+            print -r -- "${_file}"
         fi
     done < ${_report_dir}/files.txt > ${_report_dir}/missing.txt
 
@@ -923,7 +923,7 @@ retire-orphan() {
         _path+=/${_component}
 
         if [ -L ${_target}${_path} ]; then
-            warning "Not moving $1: ${_path} is a symlink"
+            warning "Not moving ${1//\\/\\\\}: ${_path} is a symlink"
             return 1
         fi
     done
@@ -932,7 +932,7 @@ retire-orphan() {
     # The loaders are schg; securelevel was checked to be 0 or less.
     chflags -h 0 ${_target}$1 || return 1
     mv ${_target}$1 ${_report_dir}/orphans$1 || return 1
-    echo $1 >> ${_report_dir}/orphans-moved.txt
+    print -r -- "$1" >> ${_report_dir}/orphans-moved.txt
     _orphans_moved=$((_orphans_moved + 1))
 
     if [[ $1 == /boot/kernel/* ]]; then
@@ -941,7 +941,7 @@ retire-orphan() {
 }
 
 keep-orphan() {
-    echo "$1: $2" >> ${_report_dir}/orphans-kept.txt
+    print -r -- "$1: $2" >> ${_report_dir}/orphans-kept.txt
     _orphans_kept=$((_orphans_kept + 1))
 }
 
@@ -952,15 +952,17 @@ ordered-orphans() {
     local -a _links
     _links=()
 
-    while read -r _file; do
+    while IFS= read -r _file; do
         if [ -L ${_target}${_file} ]; then
             _links+=(${_file})
         elif [ -f ${_target}${_file} ]; then
-            echo ${_file}
+            print -r -- "${_file}"
         fi
     done < ${_report_dir}/orphans.txt
 
-    print -l -- ${_links[@]}
+    if [ ${#_links[@]} -gt 0 ]; then
+        print -rl -- "${_links[@]}"
+    fi
 }
 
 finish-orphans() {
@@ -1198,7 +1200,7 @@ purge-orphans() {
                 print "    in use: ${_reason}" > /dev/tty
             fi
 
-            print -n "Move ${_file}? [y/N/a/q] " > /dev/tty
+            print -rn -- "Move ${_file}? [y/N/a/q] " > /dev/tty
             read -r _answer < /dev/tty || _answer="q"
 
             case ${_answer} in
@@ -1311,9 +1313,9 @@ if is-yes ${CHECK_ONLY}; then
         else
             for _file in ${(f)"$(ordered-orphans)"}; do
                 if _reason=$(orphan-keep-reason ${_file}); then
-                    echo "${_file} (in use: ${_reason})"
+                    print -r -- "${_file} (in use: ${_reason})"
                 else
-                    echo ${_file}
+                    print -r -- "${_file}"
                 fi
             done > ${_report_dir}/orphans-status.txt
 
@@ -2188,7 +2190,7 @@ origin-file() {
     [ -n "${_origin}" ] && [ -f ${_copy} ] || return 1
     [ "$(realpath ${_copy})" = "$(realpath ${_target}${REPORT_ROOT})/${_origin:t}/$1" ] || return 1
 
-    echo ${_copy}
+    print -r -- "${_copy}"
 }
 
 for _file in ${(z)PRESERVE_FILES}; do
@@ -2215,7 +2217,7 @@ done
 
 for _file in /usr/sbin/sshd /usr/libexec/sshd-session; do
     if [ -f ${_target}${_file} ]; then
-        echo "$(sha256 -q ${_target}${_file}) ${_file}"
+        print -r -- "$(sha256 -q ${_target}${_file}) ${_file}"
     fi
 done > ${_report_dir}/sshd.before
 
@@ -2324,9 +2326,9 @@ message "Registered ${#_registered[@]} packages, $(wc -l < ${_report_dir}/files.
 
 # Files the packages bring that are not there now: components left out of
 # the build (src.conf WITHOUT_*), or removed by hand.
-while read _file; do
+while IFS= read -r _file; do
     if [ ! -e "${_target}${_file}" ] && [ ! -L "${_target}${_file}" ]; then
-        echo ${_file}
+        print -r -- "${_file}"
     fi
 done < ${_report_dir}/files.txt > ${_report_dir}/added.txt
 
@@ -2336,8 +2338,8 @@ if [ ${_added_count} -gt 0 ]; then
     warning "${_added_count} packaged files are not present now and will be added (see added.txt)"
 
     if is-yes ${VERBOSE}; then
-        head -n 50 ${_report_dir}/added.txt | while read _file; do
-            message "    ${_file}"
+        head -n 50 ${_report_dir}/added.txt | while IFS= read -r _file; do
+            message "    ${_file//\\/\\\\}"
         done
     fi
 fi
@@ -2346,7 +2348,7 @@ fi
 # the regular files, silently dropping whatever they pointed to.
 _etc_symlinks=()
 
-grep '^/etc/' ${_report_dir}/files.txt | while read _file; do
+grep '^/etc/' ${_report_dir}/files.txt | while IFS= read -r _file; do
     if [ -L "${_target}${_file}" ] && (( ! ${KNOWN_ETC_SYMLINKS[(Ie)${_file}]} )); then
         _etc_symlinks+=(${_file})
     fi
@@ -2512,7 +2514,7 @@ fi
 # the slow verification, while the signals are still ignored.
 for _file in /usr/sbin/sshd /usr/libexec/sshd-session; do
     if [ -f ${_target}${_file} ]; then
-        echo "$(sha256 -q ${_target}${_file}) ${_file}"
+        print -r -- "$(sha256 -q ${_target}${_file}) ${_file}"
     fi
 done > ${_report_dir}/sshd.after
 
@@ -2594,8 +2596,9 @@ find ${_target}/etc ${_target}/boot ${_target}/root -name '*.pkgnew' \
 if [ -s ${_report_dir}/pkgnew.txt ]; then
     warning "Configuration files pkg could not merge (the new version is next to them):"
 
-    while read _file; do
-        warning "    ${_file#${_target}}"
+    while IFS= read -r _file; do
+        _file=${_file#${_target}}
+        warning "    ${_file//\\/\\\\}"
     done < ${_report_dir}/pkgnew.txt
 fi
 
