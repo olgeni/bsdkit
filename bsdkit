@@ -58,7 +58,7 @@ _BSDKIT_EXPLICIT_PKGSET=${BSDKIT_PKGSET+yes}
 
 # Default release and package URLs
 : ${BSDKIT_ROOT_URL:="https://hub.olgeni.com/FreeBSD"}
-: ${BSDKIT_VERSION:="14.3"}
+: ${BSDKIT_VERSION:="15.1"}
 : ${BSDKIT_ARCH:="amd64"}
 : ${BSDKIT_TREE:="default"}
 : ${BSDKIT_PKGSET:="nox11"}

@@ -8,7 +8,7 @@ SCRIPT_DIR=$(cd "$(dirname "${0}")" && pwd)
 IDS_FILE="${SCRIPT_DIR}/droplet-ids.txt"
 
 # Default FreeBSD version
-VERSION="14.3"
+VERSION="15.1"
 
 # Parse command line options
 USERDATA_FILE=""
@@ -28,7 +28,7 @@ while getopts "f:u:v:" opt; do
             echo "Usage: ${0} [-f filesystem] [-u user-data-file] [-v version]"
             echo "  -f filesystem   Filesystem type: ufs, zfs, or both (default: both)"
             echo "  -u file         Path to user data script file"
-            echo "  -v version      FreeBSD version to test (default: 14.3)"
+            echo "  -v version      FreeBSD version to test (default: 15.1)"
             exit 1
             ;;
     esac
