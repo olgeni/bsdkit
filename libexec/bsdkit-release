@@ -29,17 +29,19 @@ DEFAULT_ARCH=amd64
 VERSION="${DEFAULT_VERSION}"
 ARCH="${DEFAULT_ARCH}"
 KEEP_SCRATCH=no
+SRCDIR=""
 
 usage() {
-    echo "usage: ${SCRIPT_NAME} [-v VERSION] [-a ARCH] [-k] {build|extras|copy|verify|clean}" >&2
+    echo "usage: ${SCRIPT_NAME} [-v VERSION] [-a ARCH] [-s SRCDIR] [-k] {build|extras|copy|verify|clean}" >&2
     exit 2
 }
 
 OPTIND=1
-while getopts "v:a:k" OPT; do
+while getopts "v:a:s:k" OPT; do
     case ${OPT} in
         v) VERSION="${OPTARG}" ;;
         a) ARCH="${OPTARG}" ;;
+        s) SRCDIR="${OPTARG}" ;;
         k) KEEP_SCRATCH=yes ;;
         *) usage ;;
     esac
@@ -47,7 +49,10 @@ done
 shift $((OPTIND - 1))
 
 SCRATCH="/scratch/${VERSION}"
-SRC_SRC="${BSDKIT_DATA}/src/${VERSION}/src"
+## -s overrides the source tree; VERSION still names the scratch and
+## release directories.
+SRC_SRC="${SRCDIR:-${BSDKIT_DATA}/src/${VERSION}/src}"
+SRC_SRC="${SRC_SRC%/}"
 SRC_PORTS="/usr/ports"
 
 RELEASE_DEST="${BSDKIT_DATA}/release-${VERSION}-${ARCH}"
