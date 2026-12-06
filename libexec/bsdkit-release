@@ -57,9 +57,11 @@ SRC_PORTS="/usr/ports"
 
 RELEASE_DEST="${BSDKIT_DATA}/release-${VERSION}-${ARCH}"
 
-## Cloud images to build. VAGRANT-* boxes are packaged and copied to
-## R/vagrant/ by build-vagrant-boxes, since 'make install' skips them.
-CLOUDWARE="BASIC-CLOUDINIT VAGRANT-VIRTUALBOX"
+## Cloud images to build; CLOUDWARE from the environment overrides the
+## default. VAGRANT-* entries (e.g. VAGRANT-VIRTUALBOX) are packaged and
+## copied to R/vagrant/ by build-vagrant-boxes, since 'make install'
+## skips them; without any, no Vagrant box is built.
+CLOUDWARE="${CLOUDWARE:-BASIC-CLOUDINIT}"
 
 RELEASE_DIR="${SRC_SRC}/release"
 RELEASE_SAMPLE="${RELEASE_DIR}/release.conf.sample"
