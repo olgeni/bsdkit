@@ -57,6 +57,10 @@ SRC_PORTS="/usr/ports"
 
 RELEASE_DEST="${BSDKIT_DATA}/release-${VERSION}-${ARCH}"
 
+## Cloud images to build. VAGRANT-* boxes are packaged and copied to
+## R/vagrant/ by build-vagrant-boxes, since 'make install' skips them.
+CLOUDWARE="BASIC-CLOUDINIT VAGRANT-VIRTUALBOX"
+
 RELEASE_DIR="${SRC_SRC}/release"
 RELEASE_SAMPLE="${RELEASE_DIR}/release.conf.sample"
 RELEASE_CONF=""
@@ -83,7 +87,14 @@ WITH_COMPRESSED_IMAGES=1
 WITH_VMIMAGES=1
 WITH_COMPRESSED_VMIMAGES=1
 WITH_CLOUDWARE=1
-CLOUDWARE="BASIC-CLOUDINIT VAGRANT-VIRTUALBOX"
+
+## release.sh passes neither of these to make on its own, so they ride
+## along in RELEASE_FLAGS, which ends up in every release/install make
+## invocation (and is eval'd, hence the escaped quotes).
+## - CLOUDWARE: without it Makefile.vm builds every cloud image type.
+## - DISTSETS: 16.x builds no distribution sets (ftp/) by default; 15.x
+##   ignores the variable and builds them anyway.
+RELEASE_FLAGS="\${RELEASE_FLAGS} DISTSETS=YES CLOUDWARE=\"${CLOUDWARE}\""
 
 ## Workaround for Makefile.vm:108 invariant. release.sh propagates both
 ## NO_ROOT=1 and WITHOUT_QEMU=1 as MAKEOVERRIDES when NO_ROOT is set,
@@ -237,6 +248,47 @@ build-extras() {
     make -s -C "${SRC_SRC}" list-old-libs  | sed 's/^/old-libs: /'  >> "${_oldfiles}"
 }
 
+## Run a release/Makefile target in the chroot with the flags release.sh
+## uses, for follow-up work after release.sh has finished.
+release-make() {
+    chroot "${SCRATCH}" make -C /usr/src/release \
+        TARGET="${ARCH}" TARGET_ARCH="${ARCH}" \
+        __MAKE_CONF=/dev/null SRCCONF=/dev/null NOPORTS=yes \
+        NO_ROOT=1 WITHOUT_QEMU=1 DISTSETS=YES \
+        WITH_VMIMAGES=1 WITH_CLOUDWARE=1 CLOUDWARE="${CLOUDWARE}" \
+        "$@"
+}
+
+## 'make install' publishes the BASIC-CI and BASIC-CLOUDINIT images, but
+## Vagrant images only become boxes through the vagrant-box target, which
+## release.sh never runs. Package them and copy them to R/vagrant/.
+build-vagrant-boxes() {
+    local _cw _provider _objdir _dest="${SCRATCH}/R/vagrant"
+    local -a _providers=() _boxes=()
+
+    for _cw in ${=CLOUDWARE}; do
+        case ${_cw} in
+            VAGRANT-*) _providers+=(${${_cw#VAGRANT-}:l}) ;;
+        esac
+    done
+    (( ${#_providers} )) || return 0
+
+    message "Packaging Vagrant boxes: ${_providers[*]}"
+    is-mounted "${SCRATCH}/dev" || mount -t devfs devfs "${SCRATCH}/dev"
+    release-make vagrant-box
+    _objdir="${SCRATCH}$(release-make -V .OBJDIR)"
+
+    mkdir -p "${_dest}"
+    for _provider in ${_providers}; do
+        ## The box name carries a build date on -CURRENT/-STABLE, so pick
+        ## the newest one rather than recomputing the name.
+        _boxes=(${_objdir}/*.${_provider}.box(N.om[1]))
+        (( ${#_boxes} )) || error "No ${_provider} Vagrant box in ${_objdir}"
+        cp -p "${_boxes[1]}" "${_dest}/"
+    done
+    ( cd "${_dest}" && sha512 *.box > CHECKSUM.SHA512 && sha256 *.box > CHECKSUM.SHA256 )
+}
+
 cmd-build() {
     trap teardown EXIT INT TERM
 
@@ -250,6 +302,8 @@ cmd-build() {
 
     message "Running release build with ${RELEASE_CONF}"
     "${RELEASE_DIR}/release.sh" -c "${RELEASE_CONF}"
+
+    build-vagrant-boxes
 
     build-extras
 
