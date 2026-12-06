@@ -55,6 +55,8 @@ OPTIONS:
   Build Configuration:
     -v VERSION          FreeBSD version (default: ${DEFAULT_VERSION})
     -a ARCH             Target architecture (default: ${DEFAULT_ARCH})
+    -s SRCDIR           FreeBSD source directory
+                        (default: \$BSDKIT_DATA/src/\${version}/src)
     -P                  Include packages in ISO/USB images
 
 EXAMPLES:
@@ -65,7 +67,7 @@ EXAMPLES:
     ${SCRIPT_NAME} -v 14 -a amd64 -P -I
 
 DIRECTORIES:
-    Source:             \$BSDKIT_DATA/src/\${version}/src
+    Source:             \$BSDKIT_DATA/src/\${version}/src (override with -s)
     Staging:            \$BSDKIT_DATA/staging-\${version}-\${arch}
     ISO/USB:            \$BSDKIT_DATA/iso/
 
@@ -87,6 +89,7 @@ fi
 
 _version=${DEFAULT_VERSION}
 _arch=${DEFAULT_ARCH}
+_srcdir=""
 _with_packages=""
 
 _build_staging=""
@@ -94,7 +97,7 @@ _build_iso=""
 _build_usb=""
 
 OPTIND=1
-while getopts "hv:a:j:PSIUA" OPT; do
+while getopts "hv:a:s:j:PSIUA" OPT; do
     case ${OPT} in
         h)
             show_help
@@ -105,6 +108,9 @@ while getopts "hv:a:j:PSIUA" OPT; do
             ;;
         a)
             _arch="${OPTARG}"
+            ;;
+        s)
+            _srcdir="${OPTARG}"
             ;;
         j)
             # Only the removed build-release target ran make; -j is still
@@ -138,7 +144,7 @@ shift $((OPTIND - 1))
 
 # ===
 
-OS_SRCDIR=${BSDKIT_DATA}/src/${_version}/src
+OS_SRCDIR=${_srcdir:-${BSDKIT_DATA}/src/${_version}/src}
 
 if [ ! -d "${OS_SRCDIR}" ]; then
     error "Source directory not found: ${OS_SRCDIR}"
