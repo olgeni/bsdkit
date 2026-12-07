@@ -74,6 +74,13 @@
 - name: Configure monit service
   include_tasks: monit-service.yml
   loop:
+    # The rc script runs the agent under daemon -r -P, so the pidfile names
+    # the daemon(8) supervisor, which restarts the agent if it exits.
+    - service: amazon-cloudwatch-agent
+      process: amazon-cloudwatch-agent
+      pid_file: /var/run/amazon-cloudwatch-agent/daemon.pid
+      host_only: false
+
     # Installed by sysutils/amazon-efs-utils; only needed for mount -t efs.
     - service: amazon-efs-mount-watchdog
       process: amazon-efs-mount-watchdog
