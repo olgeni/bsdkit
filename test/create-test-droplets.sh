@@ -13,8 +13,12 @@ VERSION="15.1"
 # Parse command line options
 USERDATA_FILE=""
 FILESYSTEM="both"
-while getopts "f:u:v:" opt; do
+CONTEXT="${DIGITALOCEAN_CONTEXT:-}"
+while getopts "c:f:u:v:" opt; do
     case ${opt} in
+        c)
+            CONTEXT="${OPTARG}"
+            ;;
         f)
             FILESYSTEM="${OPTARG}"
             ;;
@@ -25,7 +29,8 @@ while getopts "f:u:v:" opt; do
             VERSION="${OPTARG}"
             ;;
         *)
-            echo "Usage: ${0} [-f filesystem] [-u user-data-file] [-v version]"
+            echo "Usage: ${0} [-c context] [-f filesystem] [-u user-data-file] [-v version]"
+            echo "  -c context      doctl auth context (default: DIGITALOCEAN_CONTEXT, or doctl's current context)"
             echo "  -f filesystem   Filesystem type: ufs, zfs, or both (default: both)"
             echo "  -u file         Path to user data script file"
             echo "  -v version      FreeBSD version to test (default: 15.1)"
@@ -33,6 +38,16 @@ while getopts "f:u:v:" opt; do
             ;;
     esac
 done
+
+# Run doctl in the selected auth context; --context takes precedence over
+# DIGITALOCEAN_ACCESS_TOKEN, so the droplets land in the intended account
+do_doctl() {
+    if [ -n "${CONTEXT}" ]; then
+        doctl --context "${CONTEXT}" "$@"
+    else
+        doctl "$@"
+    fi
+}
 
 # Validate filesystem option and expand it to the list of filesystems to test
 case "${FILESYSTEM}" in
@@ -124,12 +139,15 @@ create_droplet() {
         set -- "$@" --user-data-file "${USERDATA_FILE}"
     fi
 
-    doctl compute droplet create "freebsd-${VERSION}-amd64-${fs}-test" "$@"
+    do_doctl compute droplet create "freebsd-${VERSION}-amd64-${fs}-test" "$@"
 }
+
+echo "Using doctl context: ${CONTEXT:-(current)}"
+echo ""
 
 # Find FreeBSD images (single API call), failing before any droplet is created
 echo "Finding FreeBSD ${VERSION} images..."
-IMAGE_LIST=$(doctl compute image list --format ID,Name --no-header)
+IMAGE_LIST=$(do_doctl compute image list --format ID,Name --no-header)
 
 for fs in ${FILESYSTEMS}; do
     image=$(find_image "${fs}")
@@ -165,7 +183,7 @@ while :; do
         eval "ip=\"\${IP_${fs}:-}\""
         if [ -z "${ip}" ]; then
             eval "droplet_id=\"\${DROPLET_${fs}}\""
-            ip=$(doctl compute droplet get "${droplet_id}" --format PublicIPv4 --no-header 2>/dev/null || true)
+            ip=$(do_doctl compute droplet get "${droplet_id}" --format PublicIPv4 --no-header 2>/dev/null || true)
             eval "IP_${fs}=\"\${ip}\""
         fi
         if [ -z "${ip}" ]; then
