@@ -370,6 +370,14 @@ if [ -n "${DESTDIR}" ]; then
     _pkg=(pkg -c ${DESTDIR})
 fi
 
+# The packages of a newer minor release carry its OSVERSION, which is higher
+# than the running userland's: without this pkg stops at every package to
+# ask whether to ignore the mismatch. Majors cannot be crossed, so the
+# mismatch is always the expected one.
+if [ "${_current_version}" != "${BSDKIT_VERSION}" ]; then
+    _pkg+=(-o IGNORE_OSVERSION=yes)
+fi
+
 if is-yes ${FETCH_ONLY}; then
     # Retargeting the persistent configuration for a fetch would leave the
     # system pointing at a release it is not running, where the next plain
