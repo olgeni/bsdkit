@@ -78,6 +78,27 @@ END { exit !found }
 '
 }
 
+try-lock() {
+    # Take an exclusive lock on /var/run/<name>.lock, held until the shell
+    # exits (the kernel drops it with the descriptor, so a killed run leaves
+    # no stale lock). Return 1 at once if another process holds it.
+    local _lockfile="/var/run/${1}.lock"
+
+    zmodload zsh/system || return 1
+    : >> ${_lockfile} || return 1
+    zsystem flock -t 0 ${_lockfile} 2> /dev/null
+}
+
+upgrade-lock-name() {
+    # One lock per upgraded root, shared by bsdkit-upgrade-os and
+    # bsdkit-upgrade-os-pkg: two runs on the same root would race for its
+    # boot environment mount point, or write the same files.
+    local _root=$(realpath -q "${1:-/}" || echo "${1:-/}")
+
+    _root=${${_root#/}%/}
+    echo "bsdkit-upgrade-os${_root:+-${_root//\//-}}"
+}
+
 nullfs-mount() {
     local _src=$1
     local _dst=$2

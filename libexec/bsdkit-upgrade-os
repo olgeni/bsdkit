@@ -127,6 +127,11 @@ cleanup-old-src-files() {
 
 trap cleanup EXIT
 
+# Without these an interrupted run exits without running the EXIT trap,
+# leaving the boot environment mounted and the incomplete one in place.
+trap "exit 130" INT
+trap "exit 143" TERM
+
 # if [[ -z "${CAT_CMD+x}" ]]; then
 #     if command -v pv > /dev/null 2>&1; then
 #         CAT_CMD=(pv -c -w 75)
@@ -227,6 +232,11 @@ fi
 # overwrite packaged files, and pkg would advance only the packaged half.
 if [ "${_install_type}" != "tarball" ]; then
     error "Base system is '${_install_type}', refusing to upgrade"
+fi
+
+# Taken only here: the package-based path above takes the same lock itself.
+if ! try-lock $(upgrade-lock-name "${DESTDIR}"); then
+    error "another upgrade of ${DESTDIR:-/} is already running"
 fi
 
 if [ -z "${BSDKIT_VERSION}" ]; then

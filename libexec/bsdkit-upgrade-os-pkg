@@ -101,6 +101,11 @@ cleanup() {
 
 trap cleanup EXIT
 
+# Without these an interrupted run exits without running the EXIT trap,
+# leaving the boot environment mounted and the incomplete one in place.
+trap "exit 130" INT
+trap "exit 143" TERM
+
 OPTIND=1
 while getopts "d:eEfFn:v:" OPT; do
     case ${OPT} in
@@ -135,6 +140,10 @@ shift $((OPTIND - 1))
 
 if [ -d ${DESTDIR}/.base ]; then
     error "Destination directory is thin jail"
+fi
+
+if ! try-lock $(upgrade-lock-name "${DESTDIR}"); then
+    error "another upgrade of ${DESTDIR:-/} is already running"
 fi
 
 # A jail has no boot environments: it has no loader to select one, and the
