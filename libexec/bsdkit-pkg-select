@@ -1,0 +1,239 @@
+#!/usr/bin/env zsh
+#
+# bsdkit-pkg-select - Pick packages with fzf and install or delete them
+#
+#   install  packages in the repositories that are not installed
+#   delete   orphans: installed packages whose origin no repository
+#            provides any more, and that nothing depends on
+#   leaves   installed packages that nothing depends on
+#
+# Packages are listed and selected by name, not origin: the flavors of a
+# port (py311-foo, py312-foo) share an origin, and selecting the origin
+# would act on all of them.
+#
+
+setopt errreturn nounset pipefail
+
+SCRIPT_PATH="$(dirname $(realpath $0))"
+
+source ${SCRIPT_PATH}/../lib/colors.inc.sh
+
+# ===========================================================================
+
+_mode=${1:-}
+
+case ${_mode} in
+    install|delete|leaves)
+        shift
+        ;;
+    *)
+        echo "Usage: $(basename $0) install|delete|leaves [options] [query]" >&2
+        exit 64 # EX_USAGE
+        ;;
+esac
+
+# Logged as the command that was run, not as this script.
+SCRIPT_NAME="bsdkit-pkg-${_mode}"
+
+usage() {
+    echo "Usage: bsdkit pkg-${_mode} [options] [query]"
+    echo
+
+    case ${_mode} in
+        install)
+            echo "Pick packages from the repositories that are not installed, and install them."
+            ;;
+        delete)
+            echo "Pick installed packages that no repository provides any more and that"
+            echo "nothing depends on, and delete them."
+            ;;
+        leaves)
+            echo "Pick installed packages that nothing depends on, and delete them."
+            ;;
+    esac
+
+    echo
+    echo "  -h, --help          Display this help message"
+    echo "  -j, --jail JAIL     Work on the packages of a running jail"
+
+    if [ ${_mode} != leaves ]; then
+        echo "  -r, --repo REPO     Consider only this repository"
+    fi
+
+    if [ ${_mode} = leaves ]; then
+        echo "  -A, --automatic     List only packages installed as dependencies"
+    fi
+
+    echo "  -b, --base          Include the FreeBSD base system packages (FreeBSD-*)"
+    echo "  -n, --dry-run       Show what pkg would do, change nothing"
+    echo "  -y, --yes           Do not ask pkg for confirmation"
+    echo
+    echo "A query starts fzf already filtered by it."
+}
+
+# Declared first: zparseopts leaves an option that was not given unset,
+# which nounset turns into an error at the first test.
+typeset -a _help_opt=() _jail_opt=() _repo_opt=() _automatic_opt=() \
+    _base_opt=() _dry_run_opt=() _yes_opt=()
+
+zparseopts -F -D -E -K \
+    h=_help_opt -help=_help_opt \
+    j:=_jail_opt -jail:=_jail_opt \
+    r:=_repo_opt -repo:=_repo_opt \
+    A=_automatic_opt -automatic=_automatic_opt \
+    b=_base_opt -base=_base_opt \
+    n=_dry_run_opt -dry-run=_dry_run_opt \
+    y=_yes_opt -yes=_yes_opt \
+    || { usage >&2; exit 64; }
+
+if [[ -n "${_help_opt}" ]]; then
+    usage
+    exit 0
+fi
+
+if [[ -n "${_repo_opt}" ]] && [ ${_mode} = leaves ]; then
+    error "--repo does not apply to pkg-leaves"
+fi
+
+if [[ -n "${_automatic_opt}" ]] && [ ${_mode} != leaves ]; then
+    error "--automatic applies only to pkg-leaves"
+fi
+
+# Anything left over is the initial fzf query; an unknown option is not.
+if [[ "${1:-}" == -* ]]; then
+    usage >&2
+    exit 64 # EX_USAGE
+fi
+
+_query="$*"
+
+if ! command -v fzf > /dev/null 2>&1; then
+    error "required command missing (fzf)"
+fi
+
+# ---------------------------------------------------------------------------
+
+_pkg=(pkg)
+_repo_args=()
+
+if [[ -n "${_jail_opt}" ]]; then
+    _pkg+=(-j ${_jail_opt[-1]})
+fi
+
+if [[ -n "${_repo_opt}" ]]; then
+    _repo_args=(-r ${_repo_opt[-1]})
+fi
+
+_where="${_jail_opt:+jail ${_jail_opt[-1]}}"
+_where="${_where:-this host}"
+
+_workdir=$(mktemp -d -t bsdkit-pkg-${_mode})
+trap 'rm -r -f ${_workdir}' EXIT
+
+_candidates=${_workdir}/candidates
+
+# Each list is "name<TAB>comment", one package per line.
+case ${_mode} in
+    install)
+        message "Listing packages available ${_repo_opt:+in ${_repo_opt[-1]} }for ${_where}"
+
+        ${_pkg[@]} query -a '%n' > ${_workdir}/installed
+
+        # A package in several repositories is listed once.
+        ${_pkg[@]} rquery -a ${_repo_args[@]} '%n\t%c' \
+            | awk -F '\t' 'NR == FNR { installed[$1]; next } !($1 in installed) && !seen[$1]++' \
+                ${_workdir}/installed - \
+            | sort > ${_candidates}
+        ;;
+
+    delete)
+        message "Looking for orphaned packages on ${_where}"
+
+        ${_pkg[@]} rquery -a ${_repo_args[@]} '%o' | sort -u > ${_workdir}/available
+
+        # Without a catalogue every installed package looks orphaned.
+        if [ ! -s ${_workdir}/available ]; then
+            error "No repository catalogue to compare with: run 'pkg update' first"
+        fi
+
+        ${_pkg[@]} query -e '%?r == 0' '%o\t%n\t%c' \
+            | awk -F '\t' 'NR == FNR { available[$1]; next } !($1 in available) { print $2 "\t" $3 }' \
+                ${_workdir}/available - \
+            | sort > ${_candidates}
+        ;;
+
+    leaves)
+        message "Looking for ${_automatic_opt:+automatic }leaf packages on ${_where}"
+
+        _condition='%?r == 0'
+
+        if [[ -n "${_automatic_opt}" ]]; then
+            _condition='%?r == 0 && %a == 1'
+        fi
+
+        ${_pkg[@]} query -e "${_condition}" '%n\t%c' | sort > ${_candidates}
+        ;;
+esac
+
+# Deleting a base package from a picker is how a host loses its kernel, and
+# installing one adds to the base system outside upgrade-os.
+if [[ -z "${_base_opt}" ]]; then
+    _base_count=$(grep -c '^FreeBSD-' ${_candidates} || true)
+
+    if [ ${_base_count} -gt 0 ]; then
+        grep -v '^FreeBSD-' ${_candidates} > ${_workdir}/filtered || true
+        mv ${_workdir}/filtered ${_candidates}
+
+        message "Hiding ${_base_count} base system packages (use --base to show them)"
+    fi
+fi
+
+_count=$(grep -c . ${_candidates} || true)
+
+if [ ${_count} -eq 0 ]; then
+    message "No packages to choose from"
+    exit 0
+fi
+
+message "${_count} packages to choose from"
+
+# ---------------------------------------------------------------------------
+
+if [ ${_mode} = install ]; then
+    _verb="install"
+    _preview="${_pkg[*]} search ${_repo_args[*]} -f -e -S name {1}"
+else
+    _verb="delete"
+    _preview="${_pkg[*]} info {1}"
+fi
+
+# fzf exits non-zero on Esc or when nothing matches.
+_selection=($(fzf --multi --height=60% --reverse \
+    --delimiter='\t' --with-nth=1,2 --tabstop=40 \
+    --prompt="${_mode}> " \
+    --header="TAB select, ENTER ${_verb}, ESC cancel" \
+    --preview="${_preview}" --preview-window=right,50%,wrap \
+    --query="${_query}" < ${_candidates} | cut -f 1)) || true
+
+if [ ${#_selection[@]} -eq 0 ]; then
+    message "Nothing selected"
+    exit 0
+fi
+
+message "Selected ${#_selection[@]} packages: ${_selection[*]}"
+
+_action=(${_verb})
+
+if [[ -n "${_dry_run_opt}" ]]; then
+    _action+=(-n)
+fi
+
+if [[ -n "${_yes_opt}" ]]; then
+    _action+=(-y)
+fi
+
+if [ ${_mode} = install ]; then
+    _action+=(${_repo_args[@]})
+fi
+
+${_pkg[@]} ${_action[@]} ${_selection[@]}

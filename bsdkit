@@ -3629,6 +3629,18 @@ pkg-diff() {
     ${BSDKIT_SRCDIR}/libexec/bsdkit-pkg-diff "$@"
 }
 
+pkg-install() {
+    ${BSDKIT_SRCDIR}/libexec/bsdkit-pkg-select install "$@"
+}
+
+pkg-delete() {
+    ${BSDKIT_SRCDIR}/libexec/bsdkit-pkg-select delete "$@"
+}
+
+pkg-leaves() {
+    ${BSDKIT_SRCDIR}/libexec/bsdkit-pkg-select leaves "$@"
+}
+
 rewrite-pool() {
     ${BSDKIT_SRCDIR}/libexec/bsdkit-rewrite-pool "$@"
 }
