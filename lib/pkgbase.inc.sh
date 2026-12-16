@@ -357,8 +357,10 @@ remove-unowned-src() {
 
     # find does not follow symlinks, so every path is a real one beneath
     # the tree. One path per line: a name with a newline in it would split
-    # into a line that names another file.
-    find ${_srcdir} \( -type f -o -type l \) ! -path $'*\n*' \
+    # into a line that names another file. -xdev keeps both walks on the
+    # filesystem of the tree: whatever is mounted inside it (a nullfs in a
+    # jail, a dataset of its own) is not the src packages' to clean up.
+    find ${_srcdir} -xdev \( -type f -o -type l \) ! -path $'*\n*' \
         | sed -e "s|^${_root}||" | LC_ALL=C sort -u \
         | LC_ALL=C comm -23 - ${_owned} > ${_list} || { rm -f ${_owned}; return 1 }
 
@@ -370,7 +372,7 @@ remove-unowned-src() {
 
     # Deepest first, so a parent is tried after its children are gone;
     # rmdir refuses the ones that still hold something.
-    find ${_srcdir} -mindepth 1 -type d ! -path $'*\n*' \
+    find ${_srcdir} -xdev -mindepth 1 -type d ! -path $'*\n*' \
         | sed -e "s|^${_root}||" | LC_ALL=C sort -u \
         | LC_ALL=C comm -23 - ${_owned} | LC_ALL=C sort -r \
         | while IFS= read -r _file; do
