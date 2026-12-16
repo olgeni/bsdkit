@@ -148,6 +148,9 @@ These wrap the helpers in `libexec/`:
 | `upgrade-php`            | Switch to a new PHP version                         |
 | `upgrade-python`         | Switch to a new Python version                      |
 | `pkg-diff`               | Compare the packages installed on two servers       |
+| `pkg-install`            | Pick packages to install with fzf                   |
+| `pkg-delete`             | Pick orphaned packages to delete with fzf           |
+| `pkg-leaves`             | Pick leaf packages to delete with fzf               |
 | `rewrite-pool`           | Copy a ZFS pool onto a new device                   |
 | `rewrite-filesystem`     | Rewrite a ZFS dataset and destroy the original      |
 | `zfs-migrate-postgresql` | Move PostgreSQL data onto dedicated ZFS datasets    |
